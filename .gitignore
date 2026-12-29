@@ -1,6 +1,5 @@
 # IDE - VSCode
 .vscode/*
-!.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
@@ -17,6 +16,9 @@ __pycache__/
 .ipynb_checkpoints/
 Secret/
 Images/
+
+# Result files
+*.json
 
 # Ignore file types
 *.spec
