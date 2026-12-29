@@ -646,9 +646,9 @@ class Player:
     real_locations: frozenset[int]
     real_suspect: int | None
     false_item: int | None
-    physical_gold: int
+    gold: int
     knowledge: KnowledgeState
-    digital_gold: int = 0
+    rewards: int = 0
     theft_used: bool = False
     claimed_location: bool = False
     claimed_items: set[int] = field(default_factory=set)
@@ -658,10 +658,6 @@ class Player:
     @property
     def is_thief(self) -> bool:
         return self.role == "dief"
-
-    @property
-    def total_gold(self) -> int:
-        return self.physical_gold + self.digital_gold
 
 
 @dataclass(frozen=True)
@@ -737,8 +733,8 @@ class Game:
         self.wrong_guess_count = 0
         self.no_card_observation_count = 0
         self.events: list[dict[str, Any]] = []
-        self.initial_physical_gold = 0
-        self.physical_gold_spent_on_information = 0
+        self.initial_gold = 0
+        self.gold_spent = 0
         self.elite_winner: int | None = None
         self.stolen_items: frozenset[int] = frozenset()
         self.true_location = -1
@@ -821,7 +817,7 @@ class Game:
                 real_locations=player_locations,
                 real_suspect=real_suspect,
                 false_item=false_by_pid.get(pid),
-                physical_gold=(
+                gold=(
                     self.config.thief_start_gold
                     if is_thief
                     else self.config.elite_start_gold
@@ -852,8 +848,8 @@ class Game:
         self.seating = list(range(count))
         self.rng.shuffle(self.seating)
         self.sheriff = self.rng.choice(self.seating)
-        self.initial_physical_gold = sum(
-            player.physical_gold for player in self.players
+        self.initial_gold = sum(
+            player.gold for player in self.players
         )
         self._assert_setup()
 
@@ -923,9 +919,8 @@ class Game:
         final_gold = {
             player.pid: {
                 "role": player.role,
-                "physical": player.physical_gold,
-                "digital": player.digital_gold,
-                "total": player.total_gold,
+                "gold": player.gold,
+                "rewards": player.rewards,
             }
             for player in self.players
         }
@@ -1107,7 +1102,7 @@ class Game:
         others = [pid for pid in room if pid != actor.pid]
         knowledge = actor.knowledge
         # Sending information costs 2 gold, so bots never spend below that.
-        spare_gold = actor.physical_gold - 2
+        spare_gold = actor.gold - 2
         if (
             not actor.is_thief
             and spare_gold < 0
@@ -1224,7 +1219,7 @@ class Game:
         target = self.players[declaration.target]
         cost = self._action_cost(declaration)
         self.action_counts[declaration.action] += 1
-        if actor.physical_gold < cost:
+        if actor.gold < cost:
             self.action_counts["vervallen_om_goud"] += 1
             self._log(
                 "action_failed",
@@ -1234,24 +1229,24 @@ class Game:
             )
             return
         if declaration.action == ACTION_TAX:
-            amount = min(1, target.physical_gold)
-            actor.physical_gold += amount
-            target.physical_gold -= amount
+            amount = min(1, target.gold)
+            actor.gold += amount
+            target.gold -= amount
             self._expose_role(room, actor.pid, "elite")
         elif declaration.action == ACTION_STEAL:
-            amount = min(2, target.physical_gold)
-            actor.physical_gold += amount
-            target.physical_gold -= amount
+            amount = min(2, target.gold)
+            actor.gold += amount
+            target.gold -= amount
             actor.theft_used = True
             self._expose_role(room, actor.pid, "dief")
         elif declaration.action == ACTION_ROLECHECK:
-            actor.physical_gold -= cost
-            target.physical_gold += cost
+            actor.gold -= cost
+            target.gold += cost
             actor.knowledge.record_role(target.pid, target.role)
         elif declaration.action == ACTION_SEARCH:
             # The target shows his real item card, never his false one.
-            actor.physical_gold -= cost
-            target.physical_gold += cost
+            actor.gold -= cost
+            target.gold += cost
             for item in target.real_items:
                 actor.knowledge.record_exact_item(target.pid, item)
         elif declaration.action == ACTION_QUESTION:
@@ -1381,8 +1376,8 @@ class Game:
                     continue
             card = self.rng.choice(cards)
             kind, value = card
-            buyer.physical_gold -= amount
-            self.physical_gold_spent_on_information += amount
+            buyer.gold -= amount
+            self.gold_spent += amount
             self.crier_gold += amount
             self.action_counts["omroep"] += 1
             if (target, card) in self.crier_announced:
@@ -1422,7 +1417,7 @@ class Game:
             pid in knowledge.item_owner.values()
             for pid in knowledge.proven_thieves()
         )
-        budget = actor.physical_gold - 2 - SEARCH_COST * unsearched
+        budget = actor.gold - 2 - SEARCH_COST * unsearched
         if budget < 1:
             return None
         location_cards = self.config.real_location_cards_per_player
@@ -1482,7 +1477,7 @@ class Game:
         assert self.sheriff is not None
         for pid in self._table_order():
             player = self.players[pid]
-            if player.physical_gold < 2:
+            if player.gold < 2:
                 continue
             if player.is_thief:
                 self._thief_tip(player)
@@ -1536,8 +1531,8 @@ class Game:
         if solution is None:
             return
         confidence = 1.0
-        player.physical_gold -= 2
-        self.physical_gold_spent_on_information += 2
+        player.gold -= 2
+        self.gold_spent += 2
         stolen, location, thieves = solution
         correct = (
             stolen == self.stolen_items
@@ -1589,8 +1584,8 @@ class Game:
         best_reward = max(reward for reward, _, _ in choices)
         best = [choice for choice in choices if choice[0] == best_reward]
         _, kind, value = self.rng.choice(best)
-        player.physical_gold -= 2
-        self.physical_gold_spent_on_information += 2
+        player.gold -= 2
+        self.gold_spent += 2
         self.tip_counts[f"{kind}_poging"] += 1
 
         correct = False
@@ -1613,7 +1608,9 @@ class Game:
             reward = 4
 
         if correct:
-            player.digital_gold += reward
+            # All gold is one balance: a reward can be spent, taxed and stolen.
+            player.gold += reward
+            player.rewards += reward
             self.tip_counts[f"{kind}_juist"] += 1
             if kind != "dief":
                 self.secret_tips.add((kind, value, player.pid))
@@ -1657,10 +1654,8 @@ class Game:
 
     def _thief_winners(self) -> list[int]:
         thieves = [self.players[pid] for pid in self.thief_ids]
-        maximum = max(player.total_gold for player in thieves)
-        tied = [player for player in thieves if player.total_gold == maximum]
-        digital_max = max(player.digital_gold for player in tied)
-        tied = [player for player in tied if player.digital_gold == digital_max]
+        maximum = max(player.gold for player in thieves)
+        tied = [player for player in thieves if player.gold == maximum]
         unmasked_keys = [
             (
                 self.round_number + 1
@@ -1678,13 +1673,11 @@ class Game:
 
     def _assert_invariants(self) -> None:
         for player in self.players:
-            assert player.physical_gold >= 0
-            assert player.digital_gold >= 0
-        expected_physical = (
-            self.initial_physical_gold - self.physical_gold_spent_on_information
+            assert player.gold >= 0
+        rewards = sum(player.rewards for player in self.players)
+        assert self.initial_gold - self.gold_spent + rewards == sum(
+            player.gold for player in self.players
         )
-        actual_physical = sum(player.physical_gold for player in self.players)
-        assert expected_physical == actual_physical
         # Soundness: everything a notebook claims must be true in this game.
         elite_items = {
             item
@@ -1756,7 +1749,7 @@ def summarize(results: list[GameResult]) -> dict[str, Any]:
     rounds = [float(result.rounds) for result in results]
     won = [result.rounds for result in results if result.winner == "elite"]
     gold = [values for result in results for values in result.final_gold.values()]
-    elite_gold = [values["physical"] for values in gold if values["role"] == "elite"]
+    elite_gold = [values["gold"] for values in gold if values["role"] == "elite"]
     thief_gold = [values for values in gold if values["role"] == "dief"]
 
     def per_game(counts: str, key: str) -> float:
@@ -1805,10 +1798,10 @@ def summarize(results: list[GameResult]) -> dict[str, Any]:
         ),
         "elite_gold_mean": _mean(elite_gold),
         "elite_broke_rate": sum(value < 2 for value in elite_gold) / len(elite_gold),
-        "thief_physical_mean": _mean(values["physical"] for values in thief_gold),
-        "thief_digital_mean": _mean(values["digital"] for values in thief_gold),
+        "thief_gold_mean": _mean(values["gold"] for values in thief_gold),
+        "thief_rewards_mean": _mean(values["rewards"] for values in thief_gold),
         "mean_thief_winner_gold": _mean(
-            max(result.final_gold[pid]["total"] for pid in result.thief_winner)
+            max(result.final_gold[pid]["gold"] for pid in result.thief_winner)
             for result in results
         ),
         "crier_gold_per_game": _mean(result.crier_gold for result in results),
@@ -1848,14 +1841,14 @@ def _print_report(report: dict[str, dict[str, Any]]) -> None:
 
     print("\nGOUD - gemiddeld aan het eind van het spel")
     print(
-        "spelers | elite fysiek | elites <2 goud | dief fysiek | dief digitaal | "
+        "spelers | elite goud | elites <2 goud | dief goud | dief beloningen | "
         "rijkste dief | geboden bij omroeper (per spel)"
     )
     for players, row in report.items():
         print(
-            f"{players:>7} | {row['elite_gold_mean']:>12.1f} | "
-            f"{row['elite_broke_rate']:>14.0%} | {row['thief_physical_mean']:>11.1f} | "
-            f"{row['thief_digital_mean']:>13.1f} | "
+            f"{players:>7} | {row['elite_gold_mean']:>10.1f} | "
+            f"{row['elite_broke_rate']:>14.0%} | {row['thief_gold_mean']:>9.1f} | "
+            f"{row['thief_rewards_mean']:>15.1f} | "
             f"{row['mean_thief_winner_gold']:>12.1f} | {row['crier_gold_per_game']:>6.1f}"
         )
 
@@ -1964,7 +1957,7 @@ def _self_test() -> None:
         result = run_game(GameConfig(12, max_rounds=3), seed)
         assert result.rounds <= 3
         assert all(
-            values["physical"] >= 0
+            values["gold"] >= 0
             for values in result.final_gold.values()
         )
     for remembers in (False, True):
