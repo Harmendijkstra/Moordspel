@@ -37,20 +37,24 @@ import statistics
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable
+
+# Result files with a bare name go into this folder next to the script.
+RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
 
 # players: thieves, thief gold, elite gold, max room size
 RULES = {
     4: (2, 0, 14, 2),
-    5: (2, 0, 10, 3),
-    6: (2, 0, 12, 3),
-    7: (2, 0, 9, 3),
+    5: (2, 0, 12, 3),
+    6: (2, 0, 14, 3),
+    7: (2, 0, 11, 3),
     8: (2, 0, 14, 3),
-    9: (2, 0, 12, 3),
-    10: (4, 0, 26, 3),
-    11: (4, 0, 22, 3),
-    12: (4, 0, 26, 3),
+    9: (2, 0, 14, 3),
+    10: (4, 0, 20, 3),
+    11: (4, 0, 20, 3),
+    12: (4, 0, 36, 3),
 }
 # Rounds the elites still get after every thief has sent the room.
 ALARM_ROUNDS = {4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1, 11: 1, 12: 1}
@@ -59,20 +63,37 @@ SEND_COST = 2
 # All thieves hold the same location card when there are this many elites.
 SAME_LINE_ELITES = 5
 # The thieves cannot escape before the end of this round.
-ESCAPE_ROUND = {4: 3, 5: 4, 6: 4, 7: 4, 8: 4, 9: 4, 10: 5, 11: 5, 12: 6}
+ESCAPE_ROUND = {4: 4, 5: 5, 6: 5, 7: 5, 8: 5, 9: 5, 10: 6, 11: 6, 12: 6}
+# Elite gold and escape round per level. RULES and ESCAPE_ROUND hold the
+# beginner level, the default in the app. Chosen from tune3.py so that the
+# prevented heist stays the most common ending, while a thief scores clearly
+# fewer points than an elite for beginners and about as many for advanced
+# players (quietly puzzling thieves, see points()).
+LEVELS = {
+    "beginner": {players: (RULES[players][2], ESCAPE_ROUND[players]) for players in RULES},
+    "gemiddeld": {
+        4: (14, 3), 5: (9, 5), 6: (12, 5), 7: (9, 5), 8: (20, 4),
+        9: (13, 5), 10: (30, 5), 11: (22, 5), 12: (30, 6),
+    },
+    "gevorderd": {
+        4: (12, 4), 5: (9, 4), 6: (14, 4), 7: (8, 5), 8: (16, 4),
+        9: (14, 4), 10: (22, 5), 11: (20, 5), 12: (25, 6),
+    },
+}
 # How the thief bots play: when they steal ("asap" or "need"), with how many
 # rooms left they try one, and with how many they stake their last chance.
-# This is the tactic that won most often for each number of players.
+# Quiet puzzling: the levels are tuned on it. Blind guessing ("need", 9, 0)
+# gave a thief more points with 9, 11 and 12 players in 100 games.
 THIEF_TACTIC = {
     4: ("need", 0, 0),
     5: ("need", 0, 0),
-    6: ("need", 2, 0),
-    7: ("need", 3, 0),
+    6: ("need", 0, 0),
+    7: ("need", 0, 0),
     8: ("need", 0, 0),
     9: ("need", 0, 0),
-    10: ("need", 9, 0),
-    11: ("need", 2, 0),
-    12: ("need", 2, 0),
+    10: ("need", 0, 0),
+    11: ("need", 0, 0),
+    12: ("need", 0, 0),
 }
 # Gold an elite bot keeps on top of the 2 to send, in case he is robbed.
 THEFT_RESERVE = {players: 0 for players in range(4, 13)}
@@ -148,6 +169,12 @@ class GameConfig:
     # What sending the room costs a thief once his free one is used. None:
     # nothing.
     thief_send_cost: int | None = None
+    # When allies and gang mates tell each other what they know. "always":
+    # at any moment. "round": between two rounds, or when they share a room;
+    # players in different rooms cannot confer.
+    talk: str = "round"
+    # The first round in which a thief may send a room.
+    thief_send_from: int = 1
     # How many times a thief may send a room for nothing before he pays.
     thief_free_sends: int = 1
     # "open": everybody sees how much gold everybody has. "hidden": nobody
@@ -188,6 +215,8 @@ class GameConfig:
             raise ValueError("steal_plan moet asap of need zijn")
         if self.false_items not in ("own", "shared", "both"):
             raise ValueError("false_items moet own, shared of both zijn")
+        if self.talk not in ("always", "round"):
+            raise ValueError("talk moet always of round zijn")
         if self.steal_when not in ("alarm", "always"):
             raise ValueError("steal_when moet alarm of always zijn")
         if self.gold_info not in ("open", "hidden", "report"):
@@ -1133,7 +1162,7 @@ class Game:
                 self._elect_sheriff()
             rooms = self._form_rooms()
             self._play_rooms(rooms)
-            self._send()
+            self._send(table=True)
             if self.config.crier and not self.over:
                 self.step = 2 * number
                 self._town_crier()
@@ -1261,7 +1290,7 @@ class Game:
                 choices = [self._choose(self.players[pid], room) for pid in room]
                 for choice in choices:
                     self._execute(choice, room)
-                self._send()
+                self._send(room=room)
                 if self.over:
                     return
 
@@ -1800,12 +1829,28 @@ class Game:
                 share(self.alliances[index])
                 changed = True
 
-    def _send(self) -> None:
+    def _share_room(self, room: list[int]) -> None:
+        """Allies and gang mates who sit in the same room compare notes."""
+        groups = [set(members) for members in self.alliances]
+        if self.config.race:
+            groups += [set(group) for group in self.thief_groups]
+        for group in groups:
+            together = sorted(group & set(room))
+            for _ in range(2):
+                for first in together:
+                    for second in together:
+                        if first != second:
+                            self.players[first].book.absorb(self.players[second].book)
+
+    def _send(self, table: bool = False, room: list[int] | None = None) -> None:
         if self.over:
             return
-        self._form_alliances()
-        if self.config.race:
-            self._share_thieves()
+        if table or self.config.talk == "always":
+            self._form_alliances()
+            if self.config.race:
+                self._share_thieves()
+        elif room is not None:
+            self._share_room(room)
         position = self.seating.index(self.sheriff) if self.sheriff is not None else 0
         for pid in self.seating[position:] + self.seating[:position]:
             player = self.players[pid]
@@ -1841,6 +1886,8 @@ class Game:
         config = self.config
         cost = self._send_price(player)
         if player.gold < cost or self.round <= max(player.sent_round, player.wait_until):
+            return
+        if self.round < config.thief_send_from:
             return
         book = player.book
         gang = next(group for group in self.thief_groups if player.pid in group)
@@ -1933,6 +1980,33 @@ def run_game(config: GameConfig, seed: int) -> GameResult:
     return Game(config, seed).run()
 
 
+def points(result: GameResult, config: GameConfig) -> tuple[int, int]:
+    """Points of all thieves and of all elites together in one game.
+
+    A win is 2 points and half a win 1. Thieves caught: the elite who solved
+    it and his elite allies win, the other elites win half. Heist prevented:
+    every elite and both thieves of the alarm gang win half. Heist succeeded:
+    the alarm gang wins and a second gang that also got in wins half.
+    """
+    elites = config.players - config.thieves
+    if result.ending == "gepakt":
+        return 0, elites + len(result.winners)
+    if result.ending == "voorkomen":
+        return 2, elites
+    if result.ending == "buit":
+        return 4 + (2 if result.gangs_inside > 1 else 0), 0
+    return 0, 0
+
+
+def result_path(name: str) -> Path:
+    """Where a result file is written: a bare file name lands in RESULTS_DIR."""
+    path = Path(name)
+    if path.parent == Path("."):
+        path = RESULTS_DIR / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def summarize(results: list[GameResult], config: GameConfig) -> dict[str, Any]:
     games = len(results)
     solved = [result.solved_round for result in results if result.solved_round]
@@ -1966,6 +2040,10 @@ def summarize(results: list[GameResult], config: GameConfig) -> dict[str, Any]:
         "thief_escape_rate": sum(result.outcome == "dieven" for result in results) / games,
         "caught_rate": sum(result.ending == "gepakt" for result in results) / games,
         "prevented_rate": sum(result.ending == "voorkomen" for result in results) / games,
+        "thief_points": sum(points(result, config)[0] for result in results)
+        / (games * config.thieves),
+        "elite_points": sum(points(result, config)[1] for result in results)
+        / (games * (config.players - config.thieves)),
         "second_gang_rate": (
             sum(result.gangs_inside > 1 for result in results if result.ending == "buit")
             / max(1, sum(result.ending == "buit" for result in results))
@@ -2065,12 +2143,13 @@ def print_report(report: dict[str, dict[str, Any]], limits: range) -> None:
         print("\nAFLOOP")
         print(
             "spelers | dieven gepakt | roof voorkomen (bende ontsnapt zonder buit) | "
-            "roof gelukt | waarvan tweede bende ook weg"
+            "roof gelukt | waarvan tweede bende ook weg | punten per dief | punten per elite"
         )
         for players, row in report.items():
             print(
                 f"{players:>7} | {row['caught_rate']:>13.0%} | {row['prevented_rate']:>43.0%} | "
-                f"{row['thief_escape_rate']:>11.0%} | {row['second_gang_rate']:>4.0%}"
+                f"{row['thief_escape_rate']:>11.0%} | {row['second_gang_rate']:>27.0%} | "
+                f"{row['thief_points']:>15.2f} | {row['elite_points']:>16.2f}"
             )
     print("\nTEMPO - gemiddelde ronde waarin de eerste elite dit weet")
     print("spelers | kamer | dieven | voorwerpen | eerste bondgenootschap | elites met bondgenoot")
@@ -2165,6 +2244,8 @@ def _self_test() -> None:
                         thief_guess=(0, 3, 9)[seed % 3],
                         thief_all_in=(0, 2)[seed % 2],
                         thief_free_sends=seed % 2,
+                        thief_send_from=1 + seed % 2,
+                        talk=("always", "round")[seed % 2],
                         thief_send_cost=(None, 4)[seed % 2],
                         theft_reserve=(None, 2, 6)[seed % 3],
                         search_shows_location=seed in (2, 5),
@@ -2216,6 +2297,12 @@ def _parse_args() -> argparse.Namespace:
         "--actions", type=int, choices=(1, 2), help="Kameracties per ronde (standaard 2 vanaf 8 spelers)."
     )
     parser.add_argument("--elite-gold", type=int, help="Startgoud voor elke elite.")
+    parser.add_argument(
+        "--level",
+        choices=list(LEVELS),
+        default="beginner",
+        help="Niveau: bepaalt het startgoud van de elites en de ontsnapronde.",
+    )
     parser.add_argument("--thief-gold", type=int, help="Startgoud voor elke dief.")
     parser.add_argument("--thieves", type=int, help="Aantal dieven.")
     parser.add_argument(
@@ -2302,6 +2389,21 @@ def _parse_args() -> argparse.Namespace:
             "goud overhoudt voor het juiste. 0: hij gokt nooit. Standaard de "
             "beste tactiek voor dit aantal spelers."
         ),
+    )
+    parser.add_argument(
+        "--talk",
+        choices=("always", "round"),
+        default="round",
+        help=(
+            "Wanneer bondgenoten en bendegenoten overleggen. always: op elk "
+            "moment. round: tussen twee rondes of als ze in dezelfde kamer zitten."
+        ),
+    )
+    parser.add_argument(
+        "--thief-send-from",
+        type=int,
+        default=1,
+        help="De eerste ronde waarin een dief een vertrek mag doorgeven.",
     )
     parser.add_argument(
         "--thief-free-sends",
@@ -2397,7 +2499,9 @@ def _parse_args() -> argparse.Namespace:
         "--limit", type=int, default=6, help="De ronde waarin de dieven stelen."
     )
     parser.add_argument("--horizon", type=int, default=16)
-    parser.add_argument("--json", type=str)
+    parser.add_argument(
+        "--json", type=str, help="Een losse bestandsnaam komt in de map results."
+    )
     parser.add_argument("--self-test", action="store_true")
     return parser.parse_args()
 
@@ -2410,13 +2514,14 @@ def main() -> None:
         return
     report: dict[str, Any] = {}
     for players in args.players:
+        level_gold, level_escape = LEVELS[args.level][players]
         config = GameConfig(
             players,
             round_limit=args.limit,
             horizon=args.horizon,
             double_from=args.double_from,
             room_actions=args.actions,
-            elite_gold=args.elite_gold,
+            elite_gold=level_gold if args.elite_gold is None else args.elite_gold,
             thief_gold=args.thief_gold,
             thief_count=args.thieves,
             steals=args.steals,
@@ -2430,11 +2535,13 @@ def main() -> None:
             thief_real_pair=args.thief_real_pair,
             loot_kept=args.loot_kept,
             wrong_guess_wait=args.wrong_guess_wait,
-            escape_round=args.escape_round,
+            escape_round=level_escape if args.escape_round is None else args.escape_round,
             wrong_guess_alarm=args.wrong_guess_alarm,
             thief_guess=args.thief_guess,
             thief_all_in=args.thief_all_in,
             thief_free_sends=args.thief_free_sends,
+            thief_send_from=args.thief_send_from,
+            talk=args.talk,
             thief_send_cost=args.thief_send_cost,
             theft_reserve=args.theft_reserve,
             item_copies=args.item_copies,
@@ -2455,8 +2562,10 @@ def main() -> None:
         report[str(players)] = summarize(results, config)
     print_report(report, range(2, min(args.horizon, 12) + 1))
     if args.json:
-        with open(args.json, "w", encoding="utf-8") as output:
+        target = result_path(args.json)
+        with open(target, "w", encoding="utf-8") as output:
             json.dump(report, output, indent=2, ensure_ascii=False)
+        print(f"\nOpgeslagen in {target}")
 
 
 if __name__ == "__main__":
