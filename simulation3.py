@@ -1,11 +1,30 @@
-"""Event-driven Monte Carlo simulation for Elites of Nottingham.
+"""Monte Carlo simulation for Elites of Nottingham.
 
-The simulator models the rules from
-``Elites_of_Nottingham_spelregels_v3.docx``. Every bot keeps the
-notebook described in that rulebook and only acts on facts that are certain.
-It deliberately does not simulate unrestricted human conversation or deception:
-players can only learn from actions, public app information, and explicit card
-responses. This makes the balance report reproducible and exposes assumptions.
+The rules it plays by default:
+
+* A round is: sheriff, rooms, two room actions each. There is no town crier.
+* The treasury everybody looks for is one room of a castle of three wings by
+  three floors. A location card names a wing or a floor where it is not.
+  There are four such cards and every player holds one of them. A question
+  names a room; a location card that rules that room out must be shown.
+* Every real item of the elites is on two cards, held by two elites. A
+  thief's real item is on one card, and so is his false (stolen) item.
+* The race. There are two thieves, or four from ten players. They work in
+  gangs of two that know each other from the start and look for the room as
+  well. From six players all thieves hold the same location card. When both
+  thieves of a gang have sent the
+  room, the alarm sounds: the elites then have one more round to send the full
+  solution, and at least until the end of the escape round of the table. If
+  none does, the thieves win.
+* A thief starts without gold. Sending a room costs him nothing, but after a
+  wrong room he may not send in the next two rounds. Searching costs him
+  nothing either, so that searching does not give an elite away.
+* A thief may steal twice, or once when there are four thieves, whenever he
+  wants, each time as much gold as there are players. Gold is secret.
+
+The command line switches turn each of these rules on or off, and bring the
+town crier back. Every bot keeps a notebook and only acts on facts that are
+certain.
 """
 
 from __future__ import annotations
@@ -16,1016 +35,1182 @@ import math
 import random
 import statistics
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 
-# players: thieves, items, locations, thief gold, elite gold, max room size
+# players: thieves, thief gold, elite gold, max room size
 RULES = {
-    4: (2, 6, 5, 2, 13, 2),
-    5: (2, 7, 6, 2, 14, 3),
-    6: (2, 8, 7, 2, 14, 3),
-    7: (2, 9, 8, 2, 15, 3),
-    8: (2, 10, 9, 2, 15, 3),
-    9: (3, 12, 10, 3, 17, 3),
-    10: (3, 13, 11, 3, 18, 3),
-    11: (3, 14, 12, 3, 18, 3),
-    12: (3, 15, 13, 3, 20, 3),
+    4: (2, 0, 14, 2),
+    5: (2, 0, 10, 3),
+    6: (2, 0, 12, 3),
+    7: (2, 0, 9, 3),
+    8: (2, 0, 14, 3),
+    9: (2, 0, 12, 3),
+    10: (4, 0, 26, 3),
+    11: (4, 0, 22, 3),
+    12: (4, 0, 26, 3),
 }
-
-UNMASK_REWARDS = {
-    2: (5, 3),
-    3: (7, 5, 3),
-}
-
-ACTION_QUESTION = "ondervragen"
-ACTION_SEARCH = "fouilleren"
-ACTION_ROLECHECK = "rolcheck"
-ACTION_STEAL = "stelen"
-ACTION_TAX = "belasting"
-
+# Rounds the elites still get after every thief has sent the room.
+ALARM_ROUNDS = {4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1, 11: 1, 12: 1}
 SEARCH_COST = 2
-ROOM_ACTIONS_PER_ROUND = 2
-# From this many players the town crier never repeats a card (app default).
-CRIER_MEMORY_FROM = 7
+SEND_COST = 2
+# All thieves hold the same location card when there are this many elites.
+SAME_LINE_ELITES = 4
+# The thieves cannot escape before the end of this round.
+ESCAPE_ROUND = {4: 3, 5: 4, 6: 3, 7: 4, 8: 4, 9: 4, 10: 5, 11: 5, 12: 6}
+# How the thief bots play: when they steal ("asap" or "need"), with how many
+# rooms left they try one, and with how many they stake their last chance.
+# This is the tactic that won most often for each number of players.
+THIEF_TACTIC = {
+    4: ("need", 0, 0),
+    5: ("need", 0, 0),
+    6: ("need", 2, 0),
+    7: ("need", 3, 0),
+    8: ("need", 0, 0),
+    9: ("need", 0, 0),
+    10: ("need", 9, 0),
+    11: ("need", 2, 0),
+    12: ("need", 2, 0),
+}
+# Gold an elite bot keeps on top of the 2 to send, in case he is robbed.
+THEFT_RESERVE = {players: 0 for players in range(4, 13)}
+TWO_ROOM_ACTIONS_FROM = 4
+DOUBLE_ITEMS_FROM = 4
 
+# The castle: lines 0-2 are the wings, lines 3-5 the floors.
+WINGS = (0, 1, 2)
+FLOORS = (3, 4, 5)
+LINES = WINGS + FLOORS
 
-def winning_bids(bids: list[tuple], slots: int) -> list[tuple]:
-    """The highest bids win; lots decide a tie for the last places.
-
-    Each bid is ``(amount, lot, ...)`` with a random ``lot``. Only when nobody
-    bid more than the tied players do they all win.
-    """
-    ranked = sorted(bids, reverse=True)
-    if len(ranked) > slots and ranked[0][0] == ranked[slots][0]:
-        return [bid for bid in ranked if bid[0] == ranked[0][0]]
-    return ranked[:slots]
+ELITE = "elite"
+THIEF = "dief"
 
 
 @dataclass
 class GameConfig:
-    number_of_players: int
-    max_rounds: int | None = None
-    real_item_cards_per_player: int = 1
-    real_location_cards_per_player: int = 1
-    suspect_cards: bool = True
-    thief_aggression: float = 0.55
+    players: int
+    # The round in which the thieves steal: the last round of the banquet.
+    round_limit: int = 6
+    # Rounds that are played, to see when the elites would have solved it.
+    horizon: int = 16
+    double_from: int = DOUBLE_ITEMS_FROM
+    # On how many cards every item of the elites is.
+    item_copies: int = 2
+    # Searching a player also shows his location card.
+    search_shows_location: bool = False
+    room_actions: int | None = None
+    elite_gold: int | None = None
+    thief_gold: int | None = None
+    thief_count: int | None = None
+    # "line": a question names one wing or floor. "room": it names a room, and
+    # a location card that rules that room out must be shown.
+    location_question: str = "room"
+    own_name: bool = False
+    # How often a thief may steal. In the race he steals once the alarm sounds.
+    # None: twice with two thieves, once with four, so four thefts a game.
+    steals: int | None = None
+    # Gold a thief takes at once. None: as much as there are players.
+    steal_amount: int | None = None
+    # "alarm": a thief may only steal once the alarm has sounded. "always":
+    # he may steal from the first round, and does.
+    steal_when: str = "always"
+    # When a thief who may always steal does so. "asap": at once. "need": only
+    # when he lacks the gold to send, and after the alarm. None: the best
+    # tactic that was found for this number of players.
+    steal_plan: str | None = None
+    # The thieves of a gang hold the same real item, like a pair of elites, so
+    # that searching a player does not tell whether he is a thief.
+    thief_real_pair: bool = False
+    # A thief keeps the gold he steals. If not, it leaves the game.
+    loot_kept: bool = False
+    # The false item cards. "own": every thief has one of his own. "shared":
+    # the thieves of a gang hold the same one, so that they can pass for a pair
+    # of elites; there is then one stolen item for each gang. "both": every
+    # thief of a gang holds all false cards of the gang, and shows the first.
+    false_items: str = "own"
+    # Searching costs a thief nothing, so that a player who searches does not
+    # prove that he is an elite. Nobody sees the difference.
+    thief_search_free: bool = True
+    # A room that a thief tried in vain is made public, with his name.
+    wrong_guess_public: bool = False
+    # After a room tried in vain he may not send for this many more rounds.
+    wrong_guess_wait: int = 2
+    # Every room tried in vain gives the elites this many more alarm rounds.
+    wrong_guess_alarm: int = 0
+    # A thief tries a room when no more than this many rooms are left and he
+    # keeps enough gold to send the right one. 0: he only sends what is certain.
+    # None: the best tactic that was found for this number of players.
+    thief_guess: int | None = None
+    # He even stakes his last gold on it when no more than this many are left.
+    thief_all_in: int | None = None
+    # What sending the room costs a thief once his free one is used. None:
+    # nothing.
+    thief_send_cost: int | None = None
+    # How many times a thief may send a room for nothing before he pays.
+    thief_free_sends: int = 1
+    # "open": everybody sees how much gold everybody has. "hidden": nobody
+    # does. "report": hidden, but a thief can buy a list of everybody's gold
+    # for as much gold as there are players.
+    gold_info: str = "hidden"
+    # Gold an elite keeps on top of the 2 to send, in case he is robbed.
+    # None: the tuned amount for this number of players.
+    theft_reserve: int | None = None
+    # With a town crier every round ends with the blind auction of real cards.
+    crier: bool = False
+    # The race: the thieves look for the room as well and win when they send
+    # it first. "any": one thief is enough. "all": every thief has to send it.
+    # "gang": the two thieves of one gang are enough.
+    race: str = "gang"
+    # The alarm: once the thieves have sent the room, the elites get this many
+    # more rounds to send the solution. None: the tuned number for this game.
+    alarm_rounds: int | None = None
+    # The thieves cannot escape before the end of this round, however early
+    # the alarm sounds. None: the tuned round for this number of players.
+    escape_round: int | None = None
+    # The thieves are told who the other thieves are when the game starts.
+    thieves_know: bool = False
+    # How thieves team up. "": through their person cards. "none": never.
+    # "pairs": in fixed gangs of two (three thieves form one gang) that know
+    # each other from the start.
+    thief_teams: str = "pairs"
+    # Every thief holds the same location card, so that the thieves have to
+    # get the other three from the elites. Needs at least three elites.
+    thieves_same_line: bool = True
     false_card_frequency: float = 0.70
-    communication_rate: float = 0.0
-    crier_remembers: bool | None = None
     verbose: bool = False
 
     def __post_init__(self) -> None:
-        if self.number_of_players not in RULES:
+        if self.players not in RULES:
             raise ValueError("spelerstal moet tussen 4 en 12 liggen")
-        if self.max_rounds is not None and self.max_rounds < 1:
-            raise ValueError("max_rounds moet positief zijn of None")
-        if self.real_item_cards_per_player < 1:
-            raise ValueError("real_item_cards_per_player moet minimaal 1 zijn")
-        if self.real_location_cards_per_player < 1:
-            raise ValueError("real_location_cards_per_player moet minimaal 1 zijn")
-        for name, value in (
-            ("thief_aggression", self.thief_aggression),
-            ("false_card_frequency", self.false_card_frequency),
-            ("communication_rate", self.communication_rate),
-        ):
-            if not 0.0 <= value <= 1.0:
-                raise ValueError(f"{name} moet tussen 0 en 1 liggen")
+        if self.steal_plan not in (None, "asap", "need"):
+            raise ValueError("steal_plan moet asap of need zijn")
+        if self.false_items not in ("own", "shared", "both"):
+            raise ValueError("false_items moet own, shared of both zijn")
+        if self.steal_when not in ("alarm", "always"):
+            raise ValueError("steal_when moet alarm of always zijn")
+        if self.gold_info not in ("open", "hidden", "report"):
+            raise ValueError("gold_info moet open, hidden of report zijn")
+        if self.location_question not in ("line", "room"):
+            raise ValueError("location_question moet line of room zijn")
+        if self.race not in ("", "any", "all", "gang"):
+            raise ValueError("race moet leeg, any, all of gang zijn")
+
+    @property
+    def thief_send(self) -> int:
+        return self.thief_send_cost or 0
+
+    @property
+    def escape(self) -> int:
+        if self.escape_round is not None:
+            return self.escape_round
+        return ESCAPE_ROUND[self.players]
+
+    @property
+    def plan(self) -> str:
+        return self.steal_plan or THIEF_TACTIC[self.players][0]
+
+    @property
+    def guess(self) -> int:
+        if self.thief_guess is not None:
+            return self.thief_guess
+        return THIEF_TACTIC[self.players][1]
+
+    @property
+    def all_in(self) -> int:
+        if self.thief_all_in is not None:
+            return self.thief_all_in
+        return THIEF_TACTIC[self.players][2]
+
+    @property
+    def loot(self) -> int:
+        return self.players if self.steal_amount is None else self.steal_amount
+
+    @property
+    def reserve(self) -> int:
+        if self.theft_reserve is not None:
+            return self.theft_reserve
+        return THEFT_RESERVE[self.players] if self.max_steals else 0
+
+    @property
+    def max_steals(self) -> int:
+        if self.steals is not None:
+            return self.steals
+        return 2 if self.thieves <= 2 else 1
 
     @property
     def thieves(self) -> int:
-        return RULES[self.number_of_players][0]
+        if self.thief_count is not None:
+            return self.thief_count
+        return RULES[self.players][0]
 
     @property
-    def item_count(self) -> int:
-        return (
-            self.number_of_players * self.real_item_cards_per_player
-            + self.thieves
-        )
+    def elites(self) -> int:
+        return self.players - self.thieves
 
     @property
-    def location_count(self) -> int:
-        return (
-            self.number_of_players * self.real_location_cards_per_player
-            + 1
-        )
+    def doubled(self) -> bool:
+        return self.players >= self.double_from
+
+    @property
+    def real_labels(self) -> int:
+        """How many different items are on a real card."""
+        if self.doubled:
+            own = self.gangs if self.thief_real_pair else self.thieves
+            return max(1, self.elites // self.item_copies) + own
+        return self.players
+
+    @property
+    def gangs(self) -> int:
+        if self.thieves_know:
+            return 1
+        if self.thief_teams == "pairs":
+            return max(1, self.thieves // 2)
+        return self.thieves
+
+    @property
+    def stolen_count(self) -> int:
+        return self.gangs if self.false_items == "shared" else self.thieves
+
+    @property
+    def items(self) -> int:
+        return self.real_labels + self.stolen_count
 
     @property
     def thief_start_gold(self) -> int:
-        return RULES[self.number_of_players][3]
+        return self.thief_gold if self.thief_gold is not None else RULES[self.players][1]
 
     @property
     def elite_start_gold(self) -> int:
-        return RULES[self.number_of_players][4]
+        return self.elite_gold if self.elite_gold is not None else RULES[self.players][2]
 
     @property
-    def max_room_size(self) -> int:
-        return RULES[self.number_of_players][5]
+    def max_room(self) -> int:
+        return RULES[self.players][3]
 
     @property
-    def crier_memory(self) -> bool:
-        if self.crier_remembers is not None:
-            return self.crier_remembers
-        return self.number_of_players >= CRIER_MEMORY_FROM
+    def actions(self) -> int:
+        if self.room_actions is not None:
+            return self.room_actions
+        return 2 if self.players >= TWO_ROOM_ACTIONS_FROM else 1
 
     @property
-    def crier_slots(self) -> int:
-        return math.ceil(self.number_of_players / 2)
+    def trio_allowed(self) -> bool:
+        return self.elites % 2 == 1
+
+    @property
+    def crier_places(self) -> int:
+        return math.ceil(self.players / 2)
+
+    @property
+    def alarm(self) -> int:
+        if self.alarm_rounds is not None:
+            return self.alarm_rounds
+        return ALARM_ROUNDS[self.players]
 
 
 @dataclass
-class KnowledgeState:
-    """One player's notebook: a card grid per category plus the known roles.
+class Notebook:
+    """What one player knows for certain."""
 
-    Every ``record_*`` method stores one observation. ``_deduce`` then applies
-    the note-taking rules from the rulebook until nothing changes. Only facts
-    that are certain are stored, so a bot never acts on a guess.
-    """
-
-    player_count: int
-    item_count: int
-    location_count: int
-    thief_count: int
-    suspect_cards_enabled: bool = False
-    item_cards_per_player: int = 1
-    location_cards_per_player: int = 1
-    item_owner: dict[int, int] = field(default_factory=dict)
-    item_not_owned: set[tuple[int, int]] = field(default_factory=set)
-    location_owner: dict[int, int] = field(default_factory=dict)
-    location_not_owned: set[tuple[int, int]] = field(default_factory=set)
-    role_known: dict[int, str] = field(default_factory=dict)
-    # (item, pid): pid showed this item card after a plain question, so it is
-    # either his real card or his false card.
-    tentative_cards: set[tuple[int, int]] = field(default_factory=set)
-    # (pid, item, location, suspect): pid showed an unseen card after a question
-    # about these three things.
-    plain_disjunctions: set[tuple[int, int, int, int | None]] = field(
+    players: int
+    thieves: int
+    items: int
+    real_labels: int
+    doubled: bool
+    # On how many cards an item of the elites is.
+    copies: int = 2
+    # Every thief holds the same location card.
+    same_line: bool = False
+    # A stolen item is on the false cards of both thieves of a gang.
+    shared_false: bool = False
+    # How many items are stolen. None: one for every thief.
+    stolen_count: int | None = None
+    # The thieves of a gang hold the same real item.
+    pair_thieves: bool = False
+    role: dict[int, str] = field(default_factory=dict)
+    # pid -> the item on his real card.
+    real_item: dict[int, int] = field(default_factory=dict)
+    # (pid, item): he showed this item card after a question. It is his real
+    # card or, if he is a thief, his false one.
+    shown: set[tuple[int, int]] = field(default_factory=set)
+    # (item, pid): this item is not on his real card.
+    item_not: set[tuple[int, int]] = field(default_factory=set)
+    stolen: set[int] = field(default_factory=set)
+    # pid -> the wing or floor on his location card.
+    kind: dict[int, int] = field(default_factory=dict)
+    line_not: set[tuple[int, int]] = field(default_factory=set)
+    true_lines: set[int] = field(default_factory=set)
+    # Rooms a thief tried in vain: the treasury is not there.
+    not_rooms: set[tuple[int, int]] = field(default_factory=set)
+    # name -> who holds the person card with that name.
+    name_holder: dict[int, int] = field(default_factory=dict)
+    name_not: set[tuple[int, int]] = field(default_factory=set)
+    # (name, pid): he said "niets" about this name. That only binds an elite.
+    silence: set[tuple[int, int]] = field(default_factory=set)
+    # (pid, item, lines, name): he showed someone else a card after a question
+    # about these things.
+    witness: set[tuple[int, int, tuple[int, ...], int | None]] = field(
         default_factory=set
     )
-    suspect_card_owner: dict[int, int] = field(default_factory=dict)
-    suspect_card_not_owned: set[tuple[int, int]] = field(default_factory=set)
-    public_stolen_items: set[int] = field(default_factory=set)
-    deduced_stolen_items: set[int] = field(default_factory=set)
-    public_location: int | None = None
-    deduced_location: int | None = None
-    # Announced by the town crier without an owner: these things have a real
-    # card, and an announced item belongs to an elite.
-    public_real_items: set[int] = field(default_factory=set)
-    public_real_locations: set[int] = field(default_factory=set)
+    # Items the town crier announced: they are real and belong to an elite.
+    public_real: set[int] = field(default_factory=set)
+    # Players of whom the town crier has nothing left to announce.
+    announced_out: set[int] = field(default_factory=set)
 
-    def record_own_cards(
+    # ------------------------------------------------------------ records
+    def own(
         self,
         pid: int,
-        items: Iterable[int],
-        locations: Iterable[int],
-        suspect: int | None = None,
-    ) -> None:
-        for item in items:
-            self.item_owner[item] = pid
-        for location in locations:
-            self.location_owner[location] = pid
-        if suspect is not None:
-            self.suspect_card_owner[suspect] = pid
-        self._deduce()
-
-    def record_own_false_item(self, item: int) -> None:
-        self.deduced_stolen_items.add(item)
-        self._deduce()
-
-    def record_exact_item(self, pid: int, item: int) -> None:
-        self._assign(self.item_owner, self.item_not_owned, item, pid)
-        self._deduce()
-
-    def record_exact_location(self, pid: int, location: int) -> None:
-        self._assign(self.location_owner, self.location_not_owned, location, pid)
-        self._deduce()
-
-    def record_exact_suspect(self, pid: int, suspect: int) -> None:
-        self._assign(
-            self.suspect_card_owner, self.suspect_card_not_owned, suspect, pid
-        )
-        self._deduce()
-
-    def record_not_owned(
-        self,
-        pid: int,
+        role: str,
         item: int,
-        location: int,
-        suspect: int | None = None,
+        line: int,
+        name: int,
+        false_items: Iterable[int] | None = (),
     ) -> None:
-        self.item_not_owned.add((item, pid))
-        self.location_not_owned.add((location, pid))
-        if suspect is not None:
-            self.suspect_card_not_owned.add((suspect, pid))
+        self.role[pid] = role
+        self.real_item[pid] = item
+        self.kind[pid] = line
+        self.name_holder[name] = pid
+        self.stolen.update(false_items or ())
         self._deduce()
 
-    def record_plain_witness(
-        self,
-        pid: int,
-        item: int,
-        location: int,
-        suspect: int | None = None,
-    ) -> None:
-        self.plain_disjunctions.add((pid, item, location, suspect))
+    def saw_real_item(self, pid: int, item: int) -> None:
+        self._set_item(pid, item)
         self._deduce()
 
-    def record_plain_item_seen(self, pid: int, item: int) -> None:
-        self.tentative_cards.add((item, pid))
+    def saw_shown_item(self, pid: int, item: int) -> None:
+        if self.real_item.get(pid) != item:
+            self.shown.add((pid, item))
         self._deduce()
 
-    def record_role(self, pid: int, role: str) -> None:
+    def saw_line(self, pid: int, line: int) -> None:
+        self._set_kind(pid, line)
+        self._deduce()
+
+    def saw_name(self, pid: int, name: int) -> None:
+        self._set_name(name, pid)
+        self._deduce()
+
+    def saw_role(self, pid: int, role: str) -> None:
         self._set_role(pid, role)
         self._deduce()
 
-    def record_public_item(self, item: int) -> None:
-        self.public_stolen_items.add(item)
+    def heard_item(self, item: int) -> None:
+        self.public_real.add(item)
         self._deduce()
 
-    def record_public_location(self, location: int) -> None:
-        self.public_location = location
+    def heard_line(self, line: int) -> None:
+        self.true_lines.add(line)
         self._deduce()
 
-    def record_public_real_item(self, item: int) -> None:
-        self.public_real_items.add(item)
+    def heard_not_room(self, room: tuple[int, int]) -> None:
+        self.not_rooms.add(room)
         self._deduce()
 
-    def record_public_real_location(self, location: int) -> None:
-        self.public_real_locations.add(location)
+    def heard_nothing(
+        self, pid: int, item: int, lines: tuple[int, ...], name: int | None
+    ) -> None:
+        self.item_not.add((item, pid))
+        for line in lines:
+            self.line_not.add((line, pid))
+        if name is not None:
+            self.silence.add((name, pid))
         self._deduce()
 
-    def exact_solution(self) -> tuple[frozenset[int], int, frozenset[int]] | None:
+    def saw_witness(
+        self, pid: int, item: int, lines: tuple[int, ...], name: int | None
+    ) -> None:
+        self.witness.add((pid, item, lines, name))
         self._deduce()
-        stolen = self.proven_stolen_items()
-        locations = self.proven_true_locations()
-        thieves = self.proven_thieves()
-        if (
-            len(stolen) != self.thief_count
-            or len(locations) != 1
-            or len(thieves) != self.thief_count
-        ):
+
+    def absorb(self, other: "Notebook") -> None:
+        """Take over every certain fact from an ally's notebook."""
+        for pid, role in other.role.items():
+            self._set_role(pid, role)
+        for pid, item in other.real_item.items():
+            self._set_item(pid, item)
+        for pid, line in other.kind.items():
+            self._set_kind(pid, line)
+        for name, pid in other.name_holder.items():
+            self._set_name(name, pid)
+        self.shown |= other.shown
+        self.item_not |= other.item_not
+        self.stolen |= other.stolen
+        self.line_not |= other.line_not
+        self.true_lines |= other.true_lines
+        self.not_rooms |= other.not_rooms
+        self.name_not |= other.name_not
+        self.silence |= other.silence
+        self.witness |= other.witness
+        self.public_real |= other.public_real
+        self.announced_out |= other.announced_out
+        self._deduce()
+
+    # ------------------------------------------------------------ answers
+    def open_rooms(self) -> list[tuple[int, int]]:
+        """The rooms that can still be the treasury."""
+        return [
+            (wing, floor)
+            for wing in WINGS
+            for floor in FLOORS
+            if wing not in self.true_lines
+            and floor not in self.true_lines
+            and (wing, floor) not in self.not_rooms
+        ]
+
+    def room(self) -> tuple[int, int] | None:
+        """The treasury, once only one room is left."""
+        rooms = self.open_rooms()
+        return rooms[0] if len(rooms) == 1 else None
+
+    def known_thieves(self) -> set[int]:
+        return {pid for pid, role in self.role.items() if role == THIEF}
+
+    def thieves_known(self) -> bool:
+        return len(self.known_thieves()) == self.thieves
+
+    @property
+    def stolen_total(self) -> int:
+        return self.thieves if self.stolen_count is None else self.stolen_count
+
+    def items_known(self) -> bool:
+        return len(self.stolen) == self.stolen_total
+
+    def solution(self) -> tuple[frozenset[int], tuple[int, int], frozenset[int]] | None:
+        room = self.room()
+        if room is None or not self.thieves_known() or not self.items_known():
             return None
-        return frozenset(stolen), next(iter(locations)), frozenset(thieves)
+        return frozenset(self.stolen), room, frozenset(self.known_thieves())
 
-    def proven_stolen_items(self) -> set[int]:
-        return self.public_stolen_items | self.deduced_stolen_items
+    def false_lines(self) -> set[int]:
+        """The wing and floor of the theft: they are on no card."""
+        rooms = self.open_rooms()
+        result = set()
+        for index in (0, 1):
+            lines = {room[index] for room in rooms}
+            if len(lines) == 1:
+                result |= lines
+        return result
 
-    def proven_true_locations(self) -> set[int]:
-        return {
-            location
-            for location in (self.public_location, self.deduced_location)
-            if location is not None
-        }
+    def holders(self) -> dict[int, list[int]]:
+        result: dict[int, list[int]] = defaultdict(list)
+        for pid, item in self.real_item.items():
+            result[item].append(pid)
+        return result
 
-    def proven_thieves(self) -> set[int]:
-        return {pid for pid, role in self.role_known.items() if role == "dief"}
+    def proven_real(self) -> set[int]:
+        """Items that are certainly on a real card."""
+        real = set(self.real_item.values()) | self.public_real
+        # A stolen item is on one false card only (or on the two of a gang),
+        # so an item that more players showed is real.
+        showers: dict[int, set[int]] = defaultdict(set)
+        for pid, item in self.shown:
+            showers[item].add(pid)
+        most = 2 if self.shared_false else 1
+        real |= {item for item, pids in showers.items() if len(pids) > most}
+        if len(self.stolen) == self.stolen_total:
+            real |= set(range(self.items)) - self.stolen
+        return real
+
+    def item_candidates(self, pid: int) -> list[int]:
+        """The items that can be on his real card."""
+        if pid in self.real_item:
+            return [self.real_item[pid]]
+        role = self.role.get(pid)
+        holders = self.holders()
+        exact = (self.players - self.thieves) % self.copies == 0
+        result = []
+        for item in range(self.items):
+            if item in self.stolen or (item, pid) in self.item_not:
+                continue
+            if role == THIEF and item in self.public_real:
+                continue
+            known = holders.get(item)
+            if known:
+                # Only players with the same role share an item: two elites,
+                # or the two thieves of a gang if those hold a pair as well.
+                if not self.doubled:
+                    continue
+                roles = {self.role[holder] for holder in known if holder in self.role}
+                if role is not None and roles and role not in roles:
+                    continue
+                if not self.pair_thieves and (role == THIEF or THIEF in roles):
+                    continue
+                # A pair of elites is full; a gang can be larger than a pair.
+                elite_item = not self.pair_thieves or role == ELITE or ELITE in roles
+                if exact and elite_item and len(known) >= self.copies:
+                    continue
+            result.append(item)
+        return result
+
+    def interest(self, pid: int) -> int:
+        """How much there is still to learn from this player."""
+        score = 0
+        if not self.items_known():
+            if pid not in self.real_item:
+                score += 2
+            score += 2 * sum(shower == pid for shower, _ in self.shown)
+        if pid not in self.kind and self.room() is None:
+            score += 1
+        if not self.thieves_known() and pid not in self.name_holder.values():
+            score += 1
+        return score
+
+    def completion(self) -> float:
+        """The share of the solution that is certain."""
+        known = len(self.role) + len(self.stolen) + min(4, len(self.true_lines))
+        return known / (self.players + self.thieves + 4)
+
+    # ---------------------------------------------------------- deduction
+    def _set_role(self, pid: int, role: str) -> bool:
+        previous = self.role.get(pid)
+        if previous == role:
+            return False
+        if previous is not None:
+            raise AssertionError(f"tegenstrijdige rol voor speler {pid}")
+        self.role[pid] = role
+        return True
+
+    def _set_item(self, pid: int, item: int) -> bool:
+        previous = self.real_item.get(pid)
+        if previous == item:
+            return False
+        if previous is not None or (item, pid) in self.item_not or item in self.stolen:
+            raise AssertionError(f"tegenstrijdig voorwerp {item} bij speler {pid}")
+        self.real_item[pid] = item
+        return True
+
+    def _set_kind(self, pid: int, line: int) -> bool:
+        previous = self.kind.get(pid)
+        if previous == line:
+            return False
+        if previous is not None or (line, pid) in self.line_not:
+            raise AssertionError(f"tegenstrijdige locatie {line} bij speler {pid}")
+        self.kind[pid] = line
+        return True
+
+    def _set_name(self, name: int, pid: int) -> bool:
+        previous = self.name_holder.get(name)
+        if previous == pid:
+            return False
+        if previous is not None or (name, pid) in self.name_not:
+            raise AssertionError(f"tegenstrijdig persoonskaartje {name} bij {pid}")
+        self.name_holder[name] = pid
+        return True
+
+    def _add_stolen(self, item: int) -> bool:
+        if item in self.stolen:
+            return False
+        self.stolen.add(item)
+        if len(self.stolen) > self.stolen_total:
+            raise AssertionError("te veel gestolen voorwerpen")
+        return True
 
     def _deduce(self) -> None:
         changed = True
         while changed:
             changed = self._deduce_roles()
             changed |= self._deduce_items()
-            changed |= self._deduce_locations()
-            if self.suspect_cards_enabled:
-                changed |= self._deduce_person_cards()
-            changed |= self._deduce_shown_cards()
+            changed |= self._deduce_names()
+            changed |= self._deduce_lines()
+            changed |= self._deduce_witnesses()
 
     def _deduce_roles(self) -> bool:
         changed = False
-        # Only elites hold person cards, and only elites are named on them.
-        for suspect, holder in self.suspect_card_owner.items():
-            changed |= self._set_role(suspect, "elite")
-            changed |= self._set_role(holder, "elite")
-        thieves = sum(role == "dief" for role in self.role_known.values())
-        elites = len(self.role_known) - thieves
-        elite_count = self.player_count - self.thief_count
-        if thieves > self.thief_count or elites > elite_count:
-            raise AssertionError("rolkennis bevat te veel dieven of elites")
-        remaining_role = None
-        if thieves == self.thief_count:
-            remaining_role = "elite"
+        # The holder of a person card and the named player have the same role.
+        for name, holder in list(self.name_holder.items()):
+            for known, other in ((name, holder), (holder, name)):
+                role = self.role.get(known)
+                if role is not None:
+                    changed |= self._set_role(other, role)
+        thieves = sum(role == THIEF for role in self.role.values())
+        elites = len(self.role) - thieves
+        elite_count = self.players - self.thieves
+        if thieves > self.thieves or elites > elite_count:
+            raise AssertionError("te veel dieven of elites")
+        rest = None
+        if thieves == self.thieves:
+            rest = ELITE
         elif elites == elite_count:
-            remaining_role = "dief"
-        if remaining_role is not None:
-            for pid in range(self.player_count):
-                if pid not in self.role_known:
-                    self.role_known[pid] = remaining_role
+            rest = THIEF
+        if rest is not None:
+            for pid in range(self.players):
+                if pid not in self.role:
+                    self.role[pid] = rest
                     changed = True
         return changed
 
     def _deduce_items(self) -> bool:
         changed = False
-        # The town crier never announces a thief's item card.
-        for item in self.public_real_items:
-            owner = self.item_owner.get(item)
-            if owner is not None:
-                changed |= self._set_role(owner, "elite")
-            for pid, role in self.role_known.items():
-                if role == "dief":
-                    changed |= self._add((item, pid), self.item_not_owned)
-        stolen = self.proven_stolen_items()
-        changed |= self._propagate_grid(
-            self.item_owner,
-            self.item_not_owned,
-            self.item_count,
-            lambda pid: self.item_cards_per_player,
-            stolen,
-            self.thief_count,
-            self.public_real_items,
-        )
-        self.deduced_stolen_items |= stolen - self.public_stolen_items
-        return changed
+        real = self.proven_real()
+        shown_by: dict[int, set[int]] = defaultdict(set)
+        for pid, item in self.shown:
+            shown_by[pid].add(item)
+        for pid, item in list(self.shown):
+            known = self.real_item.get(pid)
+            if known == item:
+                self.shown.discard((pid, item))
+                changed = True
+            elif known is not None or item in self.stolen or (item, pid) in self.item_not:
+                # It was not his real card, so it was his false one.
+                changed |= self._add_stolen(item)
+                changed |= self._set_role(pid, THIEF)
+                self.item_not.add((item, pid))
+                self.shown.discard((pid, item))
+                changed = True
+            elif self.role.get(pid) == ELITE or item in real:
+                changed |= self._set_item(pid, item)
+                self.shown.discard((pid, item))
+                changed = True
+            elif len(shown_by[pid]) > 1:
+                # Two different items from one player: one of them is false.
+                changed |= self._set_role(pid, THIEF)
 
-    def _deduce_locations(self) -> bool:
-        true_locations = self.proven_true_locations()
-        changed = self._propagate_grid(
-            self.location_owner,
-            self.location_not_owned,
-            self.location_count,
-            lambda pid: self.location_cards_per_player,
-            true_locations,
-            1,
-            self.public_real_locations,
-        )
-        deduced = true_locations - {self.public_location}
-        if deduced:
-            self.deduced_location = next(iter(deduced))
-        return changed
-
-    def _deduce_person_cards(self) -> bool:
-        thieves = self.proven_thieves()
-        elites = {pid for pid, role in self.role_known.items() if role == "elite"}
-        cards_per_role = {"elite": 1, "dief": 0}
-        changed = self._propagate_grid(
-            self.suspect_card_owner,
-            self.suspect_card_not_owned,
-            self.player_count,
-            lambda pid: cards_per_role.get(self.role_known.get(pid)),
-            thieves,
-            self.thief_count,
-            elites,
-        )
-        for pid in thieves:
-            changed |= self._set_role(pid, "dief")
-        # Every elite holds a person card, so a player who can hold none is a thief.
-        holders = set(self.suspect_card_owner.values())
-        for pid in range(self.player_count):
-            if pid in self.role_known or pid in holders:
+        holders = self.holders()
+        # The town crier never announces a thief's item.
+        for pid, item in list(self.real_item.items()):
+            if item in self.public_real:
+                changed |= self._set_role(pid, ELITE)
+        if self.doubled:
+            for pids in holders.values():
+                if len(pids) < 2:
+                    continue
+                if not self.pair_thieves:
+                    # Only elites share an item.
+                    for pid in pids:
+                        changed |= self._set_role(pid, ELITE)
+                    continue
+                # Whoever shares an item has the same role.
+                roles = {self.role[pid] for pid in pids if pid in self.role}
+                for role in roles:
+                    for pid in pids:
+                        changed |= self._set_role(pid, role)
+        for pid in range(self.players):
+            if pid in self.real_item:
                 continue
-            if all(
-                (suspect, pid) in self.suspect_card_not_owned
-                for suspect in range(self.player_count)
-            ):
-                changed |= self._set_role(pid, "dief")
+            candidates = self.item_candidates(pid)
+            if not candidates:
+                raise AssertionError(f"geen voorwerp mogelijk voor speler {pid}")
+            if len(candidates) == 1:
+                changed |= self._set_item(pid, candidates[0])
+        if self.doubled and (self.players - self.thieves) % self.copies == 0:
+            # An elite's item is on a fixed number of cards, all held by elites.
+            for item, pids in list(self.holders().items()):
+                missing = self.copies - len(pids)
+                if missing <= 0 or not any(self.role.get(pid) == ELITE for pid in pids):
+                    continue
+                twins = [
+                    other
+                    for other in range(self.players)
+                    if other not in self.real_item
+                    and self.role.get(other) != THIEF
+                    and item in self.item_candidates(other)
+                ]
+                if len(twins) < missing:
+                    raise AssertionError(f"te weinig houders voor voorwerp {item}")
+                if len(twins) == missing:
+                    for twin in twins:
+                        changed |= self._set_item(twin, item)
+                        changed |= self._set_role(twin, ELITE)
+        # Once every real item is found, the rest is stolen.
+        located = set(self.real_item.values())
+        if len(located) == self.real_labels:
+            for item in range(self.items):
+                if item not in located:
+                    changed |= self._add_stolen(item)
         return changed
 
-    def _propagate_grid(
-        self,
-        owner: dict[int, int],
-        not_owned: set[tuple[int, int]],
-        thing_count: int,
-        cards_of: Any,
-        answers: set[int],
-        answer_total: int,
-        known_real: Iterable[int],
-    ) -> bool:
-        """Apply the row, column and counting rules to one card grid.
+    def _deduce_names(self) -> bool:
+        changed = False
+        for name, pid in self.silence:
+            if self.role.get(pid) == ELITE:
+                changed |= self._add((name, pid), self.name_not)
+            elif self.name_holder.get(name) == pid:
+                # He held the card and hid it, so it is a false one.
+                changed |= self._set_role(pid, THIEF)
+        # An elite never holds a thief's name, and a thief never an elite's.
+        for name, role in list(self.role.items()):
+            for pid, other in list(self.role.items()):
+                if role != other:
+                    changed |= self._add((name, pid), self.name_not)
+        # Everyone holds one person card and every name is on one card.
+        holding = set(self.name_holder.values())
+        for name in range(self.players):
+            if name in self.name_holder:
+                continue
+            possible = [
+                pid
+                for pid in range(self.players)
+                if pid not in holding and (name, pid) not in self.name_not
+            ]
+            if len(possible) == 1:
+                changed |= self._set_name(name, possible[0])
+                holding.add(possible[0])
+        for pid in range(self.players):
+            if pid in holding:
+                continue
+            possible = [
+                name
+                for name in range(self.players)
+                if name not in self.name_holder and (name, pid) not in self.name_not
+            ]
+            if len(possible) == 1:
+                changed |= self._set_name(possible[0], pid)
+                holding.add(pid)
+        return changed
 
-        ``answers`` are the things without a real card (stolen items, the true
-        location, thieves). ``cards_of(pid)`` is the number of real cards pid
-        holds in this grid, or None when that depends on an unknown role.
+    def _deduce_lines(self) -> bool:
+        changed = False
+        if self.same_line:
+            changed |= self._deduce_thief_line()
+        for line in self.kind.values():
+            changed |= self._add(line, self.true_lines)
+        false = self.false_lines()
+        for pid in range(self.players):
+            if pid in self.kind:
+                continue
+            possible = [
+                line
+                for line in LINES
+                if line not in false and (line, pid) not in self.line_not
+            ]
+            if len(possible) == 1:
+                changed |= self._set_kind(pid, possible[0])
+        return changed
+
+    def _deduce_thief_line(self) -> bool:
+        """Every thief holds the same location card.
+
+        Each of the other three cards is with one elite at least; the elites
+        that are left over hold any of the four. So the thieves' card is with
+        at most that many elites, and another card with at most one more.
         """
         changed = False
-        players = range(self.player_count)
-
-        # Row rule: one owner per thing, and an answer has no owner at all.
-        for thing, holder in list(owner.items()):
-            for pid in players:
-                if pid != holder:
-                    changed |= self._add((thing, pid), not_owned)
-        for thing in list(answers):
-            for pid in players:
-                changed |= self._add((thing, pid), not_owned)
-
-        # A thing nobody can own is an answer.
-        for thing in range(thing_count):
-            if thing in owner or thing in answers:
+        spare = self.players - self.thieves - 3
+        false = self.false_lines()
+        thieves = self.known_thieves()
+        holders: dict[int, list[int]] = defaultdict(list)
+        for pid, line in self.kind.items():
+            holders[line].append(pid)
+        crowded = [line for line, pids in holders.items() if len(pids) > spare + 1]
+        suspects: set[int] = set()
+        options = []
+        for line in LINES:
+            if line in false or (crowded and line not in crowded):
                 continue
-            if all((thing, pid) in not_owned for pid in players):
-                answers.add(thing)
-                changed = True
-        if len(answers) > answer_total:
-            raise AssertionError("te veel oplossingen in één categorie")
-
-        # Column rule: a player holds an exact number of real cards.
-        held = Counter(owner.values())
-        for pid in players:
-            needed = cards_of(pid)
-            if needed is None:
+            if any(
+                self.kind.get(pid, line) != line or (line, pid) in self.line_not
+                for pid in thieves
+            ):
                 continue
-            open_things = [
-                thing
-                for thing in range(thing_count)
-                if thing not in owner
-                and thing not in answers
-                and (thing, pid) not in not_owned
+            if sum(self.role.get(pid) == ELITE for pid in holders[line]) > spare:
+                continue
+            able = [
+                pid
+                for pid in range(self.players)
+                if self.role.get(pid) != ELITE
+                and self.kind.get(pid, line) == line
+                and (line, pid) not in self.line_not
             ]
-            missing = needed - held[pid]
-            if missing < 0 or len(open_things) < missing:
-                raise AssertionError(f"kaarttelling klopt niet voor speler {pid}")
-            if missing == 0:
-                for thing in open_things:
-                    not_owned.add((thing, pid))
-                    changed = True
-            elif len(open_things) == missing:
-                for thing in open_things:
-                    owner[thing] = pid
-                held[pid] = needed
-                changed = True
-
-        # A thing that certainly has a real card and only one possible holder.
-        all_answers_known = len(answers) == answer_total
-        for thing in range(thing_count):
-            if thing in owner or thing in answers:
+            if len(able) < self.thieves:
                 continue
-            if not all_answers_known and thing not in known_real:
-                continue
-            candidates = [pid for pid in players if (thing, pid) not in not_owned]
-            if len(candidates) == 1:
-                owner[thing] = candidates[0]
-                changed = True
+            options.append((line, able))
+            suspects.update(able)
+        if not options:
+            raise AssertionError("geen locatiekaartje mogelijk voor de dieven")
+        # Whoever cannot hold a card the thieves can hold is no thief.
+        for pid in range(self.players):
+            if pid not in suspects:
+                changed |= self._set_role(pid, ELITE)
+        if len(options) == 1:
+            line, able = options[0]
+            if len(able) == self.thieves:
+                for pid in able:
+                    changed |= self._set_role(pid, THIEF)
+            for pid in self.known_thieves():
+                changed |= self._set_kind(pid, line)
+        return changed
 
-        # Counting: once every real card is accounted for, the rest are answers.
-        real = set(owner) | set(known_real)
-        if len(real) == thing_count - answer_total and not all_answers_known:
-            answers.update(set(range(thing_count)) - real)
+    def _deduce_witnesses(self) -> bool:
+        changed = False
+        real = self.proven_real()
+        false = self.false_lines()
+        for entry in list(self.witness):
+            pid, item, lines, name = entry
+            holding = {holder: held for held, holder in self.name_holder.items()}
+            known_item = self.real_item.get(pid)
+            # Already explained by something that is certain: no information.
+            if (
+                known_item == item
+                or self.kind.get(pid) in lines
+                or (name is not None and holding.get(pid) == name)
+            ):
+                self.witness.discard(entry)
+                continue
+            item_possible = (pid not in self.real_item and item in self.item_candidates(pid)) or (
+                self.role.get(pid) != ELITE and item not in real
+            )
+            open_lines = (
+                []
+                if pid in self.kind
+                else [
+                    line
+                    for line in lines
+                    if line not in false and (line, pid) not in self.line_not
+                ]
+            )
+            name_possible = (
+                name is not None
+                and name not in self.name_holder
+                and pid not in holding
+                and (name, pid) not in self.name_not
+            )
+            options = int(item_possible) + int(bool(open_lines)) + int(name_possible)
+            if options == 0:
+                raise AssertionError("getoond kaartje kan niet bestaan")
+            if options > 1:
+                continue
+            if item_possible:
+                self.shown.add((pid, item))
+            elif name_possible:
+                assert name is not None
+                self._set_name(name, pid)
+            elif len(open_lines) == 1:
+                self._set_kind(pid, open_lines[0])
+            else:
+                continue
+            self.witness.discard(entry)
             changed = True
         return changed
 
-    def _deduce_shown_cards(self) -> bool:
-        changed = False
-        shown_by: dict[int, set[int]] = {}
-        for item, pid in list(self.tentative_cards):
-            shown_by.setdefault(pid, set()).add(item)
-            for other in range(self.player_count):
-                if other != pid:
-                    changed |= self._add((item, other), self.item_not_owned)
-            if self.item_owner.get(item) == pid:
-                continue
-            stolen = self.proven_stolen_items()
-            if item in stolen:
-                changed |= self._set_role(pid, "dief")
-            elif (item, pid) in self.item_not_owned:
-                # Caught: it is not his real card, so it was his false card.
-                self.deduced_stolen_items.add(item)
-                self._set_role(pid, "dief")
-                changed = True
-            elif (
-                self.role_known.get(pid) == "elite"
-                or len(stolen) == self.thief_count
-                or item in self.public_real_items
-            ):
-                changed |= self._assign(
-                    self.item_owner, self.item_not_owned, item, pid
-                )
-        for pid, items in shown_by.items():
-            if len(items) > self.item_cards_per_player:
-                changed |= self._set_role(pid, "dief")
-        for entry in list(self.plain_disjunctions):
-            changed |= self._resolve_shown(*entry)
-        return changed
-
-    def _resolve_shown(
-        self,
-        pid: int,
-        item: int,
-        location: int,
-        suspect: int | None,
-    ) -> bool:
-        """Work out which unseen card pid showed, once only one fits."""
-        if (
-            self.item_owner.get(item) == pid
-            or self.location_owner.get(location) == pid
-            or (suspect is not None and self.suspect_card_owner.get(suspect) == pid)
-            or (item, pid) in self.tentative_cards
-        ):
-            return False
-        stolen = self.proven_stolen_items()
-        real_item = (
-            item not in self.item_owner
-            and item not in stolen
-            and (item, pid) not in self.item_not_owned
-        )
-        real_location = (
-            location not in self.location_owner
-            and (location, pid) not in self.location_not_owned
-        )
-        person_card = (
-            suspect is not None
-            and suspect not in self.suspect_card_owner
-            and (suspect, pid) not in self.suspect_card_not_owned
-        )
-        false_card = (
-            self.role_known.get(pid) != "elite"
-            and item not in self.item_owner
-            and item not in self.public_real_items
-            and (item in stolen or len(stolen) < self.thief_count)
-        )
-        options = real_item + real_location + person_card + false_card
-        if options == 0:
-            raise AssertionError("getoonde kaart past bij geen enkele mogelijkheid")
-        if real_location or person_card:
-            if options > 1:
-                return False
-            if real_location:
-                return self._assign(
-                    self.location_owner, self.location_not_owned, location, pid
-                )
-            return self._assign(
-                self.suspect_card_owner, self.suspect_card_not_owned, suspect, pid
-            )
-        if real_item and false_card:
-            self.tentative_cards.add((item, pid))
-            return True
-        if real_item:
-            return self._assign(self.item_owner, self.item_not_owned, item, pid)
-        newly_stolen = item not in stolen
-        self.deduced_stolen_items.add(item)
-        return self._set_role(pid, "dief") or newly_stolen
-
     @staticmethod
-    def _add(value: tuple[int, int], target: set[tuple[int, int]]) -> bool:
+    def _add(value: Any, target: set) -> bool:
         before = len(target)
         target.add(value)
         return len(target) != before
-
-    @staticmethod
-    def _assign(
-        owner: dict[int, int],
-        not_owned: set[tuple[int, int]],
-        thing: int,
-        pid: int,
-    ) -> bool:
-        previous = owner.get(thing)
-        if previous == pid:
-            return False
-        if previous is not None or (thing, pid) in not_owned:
-            raise AssertionError(f"tegenstrijdige kaartkennis: {thing} bij speler {pid}")
-        owner[thing] = pid
-        return True
-
-    def _set_role(self, pid: int, role: str) -> bool:
-        previous = self.role_known.get(pid)
-        if previous == role:
-            return False
-        if previous is not None:
-            raise AssertionError(f"tegenstrijdige rolkennis voor speler {pid}")
-        self.role_known[pid] = role
-        return True
-
-    def candidate_items_for(self, pid: int) -> list[int]:
-        stolen = self.proven_stolen_items()
-        return [
-            item
-            for item in range(self.item_count)
-            if item not in self.item_owner
-            and item not in stolen
-            and (item, pid) not in self.item_not_owned
-        ]
-
-    def candidate_locations_for(self, pid: int) -> list[int]:
-        return [
-            location
-            for location in range(self.location_count)
-            if location not in self.location_owner
-            and (location, pid) not in self.location_not_owned
-        ]
-
-    def candidate_suspects_for(self, pid: int) -> list[int]:
-        return [
-            suspect
-            for suspect in range(self.player_count)
-            if suspect not in self.suspect_card_owner
-            and (suspect, pid) not in self.suspect_card_not_owned
-        ]
-
-    def unverified_items_of(self, pid: int) -> list[int]:
-        """Item cards pid showed that may still be his false card."""
-        stolen = self.proven_stolen_items()
-        return [
-            item
-            for item, shown_by in self.tentative_cards
-            if shown_by == pid and item not in self.item_owner and item not in stolen
-        ]
-
-    def open_questions_about(self, pid: int) -> int:
-        """How much there is still to learn from questioning pid."""
-        open_cells = len(self.candidate_items_for(pid)) + len(
-            self.candidate_locations_for(pid)
-        )
-        if self.suspect_cards_enabled:
-            open_cells += len(self.candidate_suspects_for(pid))
-        return open_cells + 3 * len(self.unverified_items_of(pid))
-
-    def completion(self) -> float:
-        placed = (
-            len(self.item_owner)
-            + len(self.proven_stolen_items())
-            + len(self.location_owner)
-            + len(self.proven_true_locations())
-            + len(self.role_known)
-        )
-        return placed / (self.item_count + self.location_count + self.player_count)
 
 
 @dataclass
 class Player:
     pid: int
     role: str
-    real_items: frozenset[int]
-    real_locations: frozenset[int]
-    real_suspect: int | None
-    false_item: int | None
+    item: int
+    line: int
+    name: int
+    false_items: tuple[int, ...]
     gold: int
-    knowledge: KnowledgeState
-    rewards: int = 0
-    theft_used: bool = False
-    claimed_location: bool = False
-    claimed_items: set[int] = field(default_factory=set)
-    claimed_thieves: set[int] = field(default_factory=set)
-    public_round: int | None = None
+    book: Notebook
+    alliance: int | None = None
+    sent_round: int = 0
+    thefts: int = 0
+    sends: int = 0
+    # The last round in which he may not send a room.
+    wait_until: int = 0
 
     @property
     def is_thief(self) -> bool:
-        return self.role == "dief"
-
-
-@dataclass(frozen=True)
-class Declaration:
-    actor: int
-    action: str
-    target: int
-    item: int | None = None
-    location: int | None = None
-    suspect: int | None = None
+        return self.role == THIEF
 
 
 @dataclass
 class GameResult:
-    player_count: int
-    seed: int
-    rounds: int
-    winner: str
-    elite_winner: int | None
-    thief_winner: tuple[int, ...]
-    true_solution: tuple[list[int], int, list[int]]
-    public_thieves: list[int]
-    first_unmasked_round: int | None
-    final_gold: dict[int, dict[str, Any]]
-    action_counts: Counter[str]
-    tip_counts: Counter[str]
-    wrong_guess_count: int
-    no_card_observation_count: int
-    final_knowledge_completion: float
-    events: list[dict[str, Any]]
+    players: int
+    solved_round: int | None
+    # Rooms of round r are step 2r - 1, the town crier of round r is step 2r.
+    solved_step: int | None
+    # "elite" or "dieven" once the race is decided.
+    outcome: str | None
+    decided_round: int | None
+    winners: tuple[int, ...]
+    alliances: list[list[int]]
+    first_alliance_round: int | None
     milestones: dict[str, int | None]
-    crier_gold: int
-    facts_public_round: int | None
-    max_knowledge_contradictions: int = 0
-
-    def summary_dict(self) -> dict[str, Any]:
-        return {
-            "players": self.player_count,
-            "seed": self.seed,
-            "rounds": self.rounds,
-            "winner": self.winner,
-            "elite_winner": self.elite_winner,
-            "thief_winner": list(self.thief_winner),
-            "public_thieves": self.public_thieves,
-            "first_unmasked_round": self.first_unmasked_round,
-            "wrong_guess_count": self.wrong_guess_count,
-            "no_card_observation_count": self.no_card_observation_count,
-            "final_knowledge_completion": self.final_knowledge_completion,
-            "action_counts": dict(self.action_counts),
-            "tip_counts": dict(self.tip_counts),
-            "milestones": self.milestones,
-            "crier_gold": self.crier_gold,
-            "facts_public_round": self.facts_public_round,
-            "final_gold": self.final_gold,
-        }
+    actions: Counter[str]
+    elite_gold: list[int]
+    events: list[dict[str, Any]]
 
 
 class Game:
     def __init__(self, config: GameConfig, seed: int) -> None:
         self.config = config
-        self.seed = seed
         self.rng = random.Random(seed)
         self.players: list[Player] = []
-        self.seating: list[int] = []
+        self.round = 0
+        self.step = 0
+        self.solved_step: int | None = None
+        self.announced: set[tuple[int, tuple[str, int]]] = set()
+        # Thieves who found each other share everything they know.
+        self.thief_groups: list[set[int]] = []
+        self.thief_sent: set[int] = set()
+        self.blocked: set[int] = set()
+        # What every thief believes about the gold of the others.
+        self.gold_notes: dict[int, dict[int, int]] = {}
+        self.gold_reports: set[int] = set()
+
+        self.alarm_round: int | None = None
+        self.escaped = False
         self.sheriff: int | None = None
-        self.round_number = 0
-        self.public_unmasked: set[int] = set()
-        self.public_unmasked_round: dict[int, int] = {}
-        self.public_facts_released = False
-        self.secret_tips: set[tuple[str, int, int]] = set()
-        self.action_counts: Counter[str] = Counter()
-        self.tip_counts: Counter[str] = Counter()
-        self.wrong_guess_count = 0
-        self.no_card_observation_count = 0
+        self.alliances: list[list[int]] = []
+        self.first_alliance_round: int | None = None
+        self.winner: int | None = None
+        self.winners: tuple[int, ...] = ()
+        self.actions: Counter[str] = Counter()
         self.events: list[dict[str, Any]] = []
-        self.initial_gold = 0
-        self.gold_spent = 0
-        self.elite_winner: int | None = None
-        self.stolen_items: frozenset[int] = frozenset()
-        self.true_location = -1
-        self.thief_ids: frozenset[int] = frozenset()
-        self.crier_cards: dict[int, list[tuple[str, int]]] = {}
-        self.crier_announced: set[tuple[int, tuple[str, int]]] = set()
-        self.crier_exhausted: dict[int, set[int]] = {}
-        self.crier_gold = 0
         self.milestones: dict[str, int | None] = {
-            "locatie": None,
+            "kamer": None,
             "dieven": None,
             "voorwerpen": None,
         }
-        self.facts_public_round: int | None = None
         self._setup()
 
+    # -------------------------------------------------------------- setup
     def _setup(self) -> None:
-        count = self.config.number_of_players
-        self.thief_ids = frozenset(
-            self.rng.sample(range(count), self.config.thieves)
-        )
-        self.stolen_items = frozenset(
-            self.rng.sample(range(self.config.item_count), self.config.thieves)
-        )
-        self.true_location = self.rng.randrange(self.config.location_count)
-
-        real_items = list(set(range(self.config.item_count)) - self.stolen_items)
-        real_locations = list(
-            set(range(self.config.location_count)) - {self.true_location}
-        )
+        config = self.config
+        count = config.players
+        self.thief_ids = frozenset(self.rng.sample(range(count), config.thieves))
         elite_ids = sorted(set(range(count)) - self.thief_ids)
-        role_card_subjects = elite_ids[:]
-        self.rng.shuffle(real_items)
-        self.rng.shuffle(real_locations)
-        self.rng.shuffle(role_card_subjects)
-        false_items = list(self.stolen_items)
-        self.rng.shuffle(false_items)
-        false_by_pid = dict(zip(sorted(self.thief_ids), false_items))
+        thief_ids = sorted(self.thief_ids)
+
+        # Items. The labels are shuffled so that a number says nothing.
+        labels = list(range(config.items))
+        self.rng.shuffle(labels)
+        item_of: dict[int, int] = {}
+        if config.doubled:
+            order = elite_ids[:]
+            self.rng.shuffle(order)
+            groups = max(1, len(order) // config.item_copies)
+            for index, pid in enumerate(order):
+                # Elites that are left over join one of the groups.
+                slot = index // config.item_copies
+                item_of[pid] = labels[slot if slot < groups else self.rng.randrange(groups)]
+            if not config.thief_real_pair:
+                for index, pid in enumerate(thief_ids):
+                    item_of[pid] = labels[groups + index]
+        else:
+            order = list(range(count))
+            self.rng.shuffle(order)
+            for index, pid in enumerate(order):
+                item_of[pid] = labels[index]
+        stolen = labels[config.real_labels:]
+        assert len(stolen) == config.stolen_count
+        self.stolen_items = frozenset(stolen)
+        false_of: dict[int, tuple[int, ...]] = {}
+        if config.false_items == "own":
+            mixed = self.rng.sample(stolen, len(stolen))
+            false_of = {pid: (item,) for pid, item in zip(thief_ids, mixed)}
+
+        # The room of the theft and the four location cards.
+        self.true_room = (self.rng.choice(WINGS), self.rng.choice(FLOORS))
+        kinds = [line for line in LINES if line not in self.true_room]
+        if config.thieves_same_line and len(elite_ids) >= SAME_LINE_ELITES:
+            self.rng.shuffle(kinds)
+            # The elites hold the other three kinds at least once.
+            spread = kinds[1:] + [
+                self.rng.choice(kinds) for _ in range(len(elite_ids) - 3)
+            ]
+            self.rng.shuffle(spread)
+            by_pid = dict(zip(elite_ids, spread))
+            by_pid.update({pid: kinds[0] for pid in thief_ids})
+            cards = [by_pid[pid] for pid in range(count)]
+        else:
+            cards = kinds * (count // len(kinds)) + self.rng.sample(
+                kinds, count % len(kinds)
+            )
+            self.rng.shuffle(cards)
+
+        if config.thieves_know:
+            self.thief_groups = [set(thief_ids)]
+        elif config.thief_teams == "pairs":
+            order = thief_ids[:]
+            self.rng.shuffle(order)
+            self.thief_groups = [set(order[index:index + 2]) for index in range(0, len(order), 2)]
+            if len(self.thief_groups) > 1 and len(self.thief_groups[-1]) == 1:
+                # Nobody works alone: the odd thief joins the last gang.
+                loner = self.thief_groups.pop()
+                self.thief_groups[-1] |= loner
+        else:
+            self.thief_groups = [{pid} for pid in thief_ids]
+
+        if config.thief_real_pair and config.doubled:
+            for index, group in enumerate(self.thief_groups):
+                for pid in group:
+                    item_of[pid] = labels[groups + index]
+        if config.false_items != "own":
+            start = 0
+            for group in self.thief_groups:
+                size = 1 if config.false_items == "shared" else len(group)
+                for pid in group:
+                    false_of[pid] = tuple(stolen[start:start + size])
+                start += size
+
+        # Person cards: the elites' names among the elites, the thieves' names
+        # among the thieves. A thief's card is false. In a gang the names stay
+        # inside the gang, so that a card never gives another gang away.
+        elite_names = elite_ids[:]
+        self.rng.shuffle(elite_names)
+        name_of = dict(zip(elite_ids, elite_names))
+        circles = (
+            [sorted(group) for group in self.thief_groups]
+            if config.thief_teams == "pairs" and not config.thieves_know
+            else [thief_ids]
+        )
+        for circle in circles:
+            names = circle[:]
+            self.rng.shuffle(names)
+            name_of.update(zip(circle, names))
+        same_line = config.thieves_same_line and len(elite_ids) >= SAME_LINE_ELITES
 
         for pid in range(count):
-            is_thief = pid in self.thief_ids
-            knowledge = KnowledgeState(
+            thief = pid in self.thief_ids
+            book = Notebook(
                 count,
-                self.config.item_count,
-                self.config.location_count,
-                self.config.thieves,
-                self.config.suspect_cards,
-                self.config.real_item_cards_per_player,
-                self.config.real_location_cards_per_player,
+                config.thieves,
+                config.items,
+                config.real_labels,
+                config.doubled,
+                config.item_copies,
+                same_line,
+                config.false_items != "own",
+                config.stolen_count,
+                config.thief_real_pair and config.doubled,
             )
-            item_start = pid * self.config.real_item_cards_per_player
-            location_start = pid * self.config.real_location_cards_per_player
-            player_items = frozenset(
-                real_items[
-                    item_start:
-                    item_start + self.config.real_item_cards_per_player
-                ]
+            book.own(
+                pid,
+                THIEF if thief else ELITE,
+                item_of[pid],
+                cards[pid],
+                name_of[pid],
+                false_of.get(pid, ()),
             )
-            player_locations = frozenset(
-                real_locations[
-                    location_start:
-                    location_start + self.config.real_location_cards_per_player
-                ]
+            self.players.append(
+                Player(
+                    pid=pid,
+                    role=THIEF if thief else ELITE,
+                    item=item_of[pid],
+                    line=cards[pid],
+                    name=name_of[pid],
+                    false_items=false_of.get(pid, ()),
+                    gold=config.thief_start_gold if thief else config.elite_start_gold,
+                    book=book,
+                )
             )
-            # The person cards are shuffled among the elites, so an elite may
-            # hold his own name or that of another elite.
-            real_suspect = (
-                role_card_subjects[elite_ids.index(pid)]
-                if self.config.suspect_cards and not is_thief
-                else None
-            )
-            knowledge.record_own_cards(
-                pid, player_items, player_locations, real_suspect
-            )
-            knowledge.record_role(pid, "dief" if is_thief else "elite")
-            player = Player(
-                pid=pid,
-                role="dief" if is_thief else "elite",
-                real_items=player_items,
-                real_locations=player_locations,
-                real_suspect=real_suspect,
-                false_item=false_by_pid.get(pid),
-                gold=(
-                    self.config.thief_start_gold
-                    if is_thief
-                    else self.config.elite_start_gold
-                ),
-                knowledge=knowledge,
-            )
-            if player.is_thief and player.false_item is not None:
-                knowledge.record_own_false_item(player.false_item)
-            self.players.append(player)
-
-        # The town crier can announce every real card, except a thief's item.
+        # The town crier announces real cards only: of a thief just his location.
         self.crier_cards = {
-            player.pid: (
-                []
-                if player.is_thief
-                else [("item", item) for item in sorted(player.real_items)]
-            )
-            + [("location", location) for location in sorted(player.real_locations)]
-            + (
-                [("suspect", player.real_suspect)]
-                if player.real_suspect is not None
-                else []
-            )
+            player.pid: ([] if player.is_thief else [("item", player.item)])
+            + [("line", player.line)]
+            + ([] if player.is_thief else [("name", player.name)])
             for player in self.players
         }
-        self.crier_exhausted = {pid: set() for pid in range(count)}
-
+        for group in self.thief_groups:
+            for first in group:
+                for second in group:
+                    if first != second:
+                        self.players[first].book.saw_role(second, THIEF)
         self.seating = list(range(count))
         self.rng.shuffle(self.seating)
         self.sheriff = self.rng.choice(self.seating)
-        self.initial_gold = sum(
-            player.gold for player in self.players
-        )
-        self._assert_setup()
 
-    def _assert_setup(self) -> None:
-        actual_real_items = {
-            item for player in self.players for item in player.real_items
-        }
-        expected_real_items = set(range(self.config.item_count)) - self.stolen_items
-        assert actual_real_items == expected_real_items
-        assert len(actual_real_items) == (
-            self.config.number_of_players * self.config.real_item_cards_per_player
-        )
-        actual_real_locations = {
-            location
-            for player in self.players
-            for location in player.real_locations
-        }
-        assert actual_real_locations == (
-            set(range(self.config.location_count)) - {self.true_location}
-        )
-        assert len(actual_real_locations) == (
-            self.config.number_of_players
-            * self.config.real_location_cards_per_player
-        )
-        elites = set(range(self.config.number_of_players)) - set(self.thief_ids)
-        named = [
-            player.real_suspect
-            for player in self.players
-            if player.real_suspect is not None
-        ]
-        if self.config.suspect_cards:
-            assert sorted(named) == sorted(elites)
-            assert all(
-                (player.real_suspect is not None) == (player.pid in elites)
-                for player in self.players
-            )
-        else:
-            assert not named
-        assert len(self.thief_ids) == self.config.thieves
-        assert {p.false_item for p in self.players if p.is_thief} == set(self.stolen_items)
+    @property
+    def over(self) -> bool:
+        return self.winner is not None or self.escaped
 
+    # --------------------------------------------------------------- flow
     def run(self) -> GameResult:
-        round_numbers = (
-            range(1, self.config.max_rounds + 1)
-            if self.config.max_rounds is not None
-            else self._unlimited_rounds()
-        )
-        for round_number in round_numbers:
-            self.round_number = round_number
-            if round_number > 1:
+        solved_round = None
+        for number in range(1, self.config.horizon + 1):
+            self.round = number
+            self.step = 2 * number - 1
+            if number > 1:
                 self._elect_sheriff()
             rooms = self._form_rooms()
             self._play_rooms(rooms)
-            self._talk_at_table()
-            self._town_crier()
-            self._send_information()
+            self._send()
+            if self.config.crier and not self.over:
+                self.step = 2 * number
+                self._town_crier()
+                self._send()
             self._note_milestones()
-            self._assert_invariants()
-            if self.elite_winner is not None:
+            self._assert_sound()
+            if (
+                self.winner is None
+                and self.alarm_round is not None
+                and number >= self.alarm_round + self._alarm_rounds()
+                and number >= self.config.escape
+            ):
+                self.escaped = True
+            if self.winner is not None:
+                solved_round = number
+            if self.over:
                 break
-
-        winner = "elite" if self.elite_winner is not None else "timeout"
-        thief_winner = self._thief_winners()
-        completion = statistics.mean(
-            player.knowledge.completion() for player in self.players
-        )
-        final_gold = {
-            player.pid: {
-                "role": player.role,
-                "gold": player.gold,
-                "rewards": player.rewards,
-            }
-            for player in self.players
-        }
-        first_unmasked = (
-            min(self.public_unmasked_round.values())
-            if self.public_unmasked_round
-            else None
-        )
         return GameResult(
-            player_count=self.config.number_of_players,
-            seed=self.seed,
-            rounds=self.round_number,
-            winner=winner,
-            elite_winner=self.elite_winner,
-            thief_winner=tuple(thief_winner),
-            true_solution=(
-                sorted(self.stolen_items),
-                self.true_location,
-                sorted(self.thief_ids),
-            ),
-            public_thieves=sorted(self.public_unmasked),
-            first_unmasked_round=first_unmasked,
-            final_gold=final_gold,
-            action_counts=self.action_counts.copy(),
-            tip_counts=self.tip_counts.copy(),
-            wrong_guess_count=self.wrong_guess_count,
-            no_card_observation_count=self.no_card_observation_count,
-            final_knowledge_completion=completion,
-            events=self.events,
+            players=self.config.players,
+            solved_round=solved_round,
+            solved_step=self.solved_step,
+            outcome="elite" if self.winner is not None else "dieven" if self.escaped else None,
+            decided_round=self.round if self.over else None,
+            winners=self.winners,
+            alliances=[sorted(members) for members in self.alliances],
+            first_alliance_round=self.first_alliance_round,
             milestones=dict(self.milestones),
-            crier_gold=self.crier_gold,
-            facts_public_round=self.facts_public_round,
+            actions=self.actions + Counter(geblokkeerd=len(self.blocked)),
+            elite_gold=[player.gold for player in self.players if not player.is_thief],
+            events=self.events,
         )
-
-    @staticmethod
-    def _unlimited_rounds():
-        round_number = 1
-        while True:
-            yield round_number
-            round_number += 1
-
-    def _table_order(self) -> list[int]:
-        assert self.sheriff is not None
-        position = self.seating.index(self.sheriff)
-        return self.seating[position:] + self.seating[:position]
 
     def _elect_sheriff(self) -> None:
-        votes = Counter()
+        votes: Counter[int] = Counter()
         for player in self.players:
             eligible = [pid for pid in range(len(self.players)) if pid != player.pid]
-            known_elites = [
-                pid
-                for pid in eligible
-                if player.knowledge.role_known.get(pid) == "elite"
-            ]
-            pool = known_elites if known_elites and self.rng.random() < 0.65 else eligible
+            trusted = [pid for pid in eligible if player.book.role.get(pid) == ELITE]
+            pool = trusted if trusted and self.rng.random() < 0.65 else eligible
             votes[self.rng.choice(pool)] += 1
-        leaders = [pid for pid, count in votes.items() if count == max(votes.values())]
-        self.sheriff = self.rng.choice(leaders) if len(leaders) > 1 else leaders[0]
-        assert self.sheriff in range(self.config.number_of_players)
+        best = max(votes.values())
+        self.sheriff = self.rng.choice(
+            sorted(pid for pid, count in votes.items() if count == best)
+        )
 
     def _form_rooms(self) -> list[list[int]]:
         assert self.sheriff is not None
-        order = self._table_order()
+        position = self.seating.index(self.sheriff)
+        order = self.seating[position:] + self.seating[:position]
         remaining = set(order)
         rooms: list[list[int]] = []
-
-        # Players choose to sit with whoever they still have most to ask.
-        companion = self._most_interesting(
-            self.players[self.sheriff],
-            [
-                pid
-                for pid in sorted(remaining - {self.sheriff})
-                if self._can_finish_rooms(
-                    rooms + [[self.sheriff, pid]],
-                    remaining - {self.sheriff, pid},
-                )
-            ],
+        sheriff = self.players[self.sheriff]
+        scores = {
+            pid: self._room_score(sheriff, pid)
+            for pid in sorted(remaining - {self.sheriff})
+            if self._can_finish(rooms + [[self.sheriff, pid]], len(remaining) - 2)
+        }
+        companion = self.rng.choice(
+            [pid for pid, score in scores.items() if score == max(scores.values())]
         )
         rooms.append([self.sheriff, companion])
         remaining.difference_update((self.sheriff, companion))
-
         for pid in order:
             if pid not in remaining:
                 continue
-            notebook = self.players[pid].knowledge
-            options: list[tuple[int, str, int]] = []
-            for room_index, room in enumerate(rooms):
-                if len(room) < self.config.max_room_size:
+            book = self.players[pid].book
+            options: list[tuple[float, str, int]] = []
+            chooser = self.players[pid]
+            for index, room in enumerate(rooms):
+                if len(room) < self.config.max_room:
                     joined = [members[:] for members in rooms]
-                    joined[room_index].append(pid)
-                    if self._can_finish_rooms(joined, remaining - {pid}):
-                        interest = max(
-                            notebook.open_questions_about(member) for member in room
+                    joined[index].append(pid)
+                    if self._can_finish(joined, len(remaining) - 1):
+                        scores = [self._room_score(chooser, member) for member in room]
+                        avoided = any(
+                            score < self._interest(chooser, member)
+                            for score, member in zip(scores, room)
                         )
-                        options.append((interest, "join", room_index))
+                        options.append(
+                            (max(scores) - (0.5 if avoided else 0), "join", index)
+                        )
             for partner in sorted(remaining - {pid}):
-                started = rooms + [[pid, partner]]
-                if self._can_finish_rooms(started, remaining - {pid, partner}):
-                    options.append(
-                        (notebook.open_questions_about(partner), "start", partner)
-                    )
-            if not options:
-                raise AssertionError("geen geldige kamerkeuze")
-            best = max(interest for interest, _, _ in options)
+                if self._can_finish(rooms + [[pid, partner]], len(remaining) - 2):
+                    options.append((self._room_score(chooser, partner), "start", partner))
+            best = max(score for score, _, _ in options)
             _, action, value = self.rng.choice(
                 [option for option in options if option[0] == best]
             )
@@ -1035,1009 +1220,1147 @@ class Game:
             else:
                 rooms.append([pid, value])
                 remaining.difference_update((pid, value))
-
         assert not remaining
-        assert all(2 <= len(room) <= self.config.max_room_size for room in rooms)
-        assert sorted(pid for room in rooms for pid in room) == list(
-            range(self.config.number_of_players)
-        )
+        assert all(2 <= len(room) <= self.config.max_room for room in rooms)
         return rooms
 
-    def _can_finish_rooms(
-        self, rooms: list[list[int]], unplaced: set[int]
-    ) -> bool:
-        room_sizes = [max(0, self.config.max_room_size - len(room)) for room in rooms]
-        remaining = len(unplaced)
-
-        # Small dynamic program over room sizes, removing the unnecessary
-        # distinction between player identities.
-        def assign(count: int, capacities: tuple[int, ...]) -> bool:
-            if count == 0:
+    def _can_finish(self, rooms: list[list[int]], unplaced: int) -> bool:
+        """Whether the players that are left can all get a room of two or three."""
+        space = sum(self.config.max_room - len(room) for room in rooms)
+        for joining in range(min(space, unplaced) + 1):
+            rest = unplaced - joining
+            if rest == 0 or (rest >= 2 and (self.config.max_room >= 3 or rest % 2 == 0)):
                 return True
-            ordered = tuple(sorted(capacities, reverse=True))
-            key = (count, ordered)
-            if key in memo:
-                return memo[key]
-            if ordered and ordered[0] > 0:
-                for index, capacity in enumerate(ordered):
-                    if capacity == 0:
-                        continue
-                    next_capacities = list(ordered)
-                    next_capacities[index] -= 1
-                    if assign(count - 1, tuple(next_capacities)):
-                        memo[key] = True
-                        return True
-            for size in (2, 3):
-                if size <= self.config.max_room_size and size <= count:
-                    if assign(count - size, ordered):
-                        memo[key] = True
-                        return True
-            memo[key] = False
-            return False
-
-        memo: dict[tuple[int, tuple[int, ...]], bool] = {}
-        return assign(remaining, tuple(room_sizes))
+        return False
 
     def _play_rooms(self, rooms: list[list[int]]) -> None:
-        for room in rooms:
-            # Every action is announced and then carried out, twice per round.
-            for _ in range(ROOM_ACTIONS_PER_ROUND):
-                declarations = [
-                    self._choose_action(self.players[pid], room) for pid in room
-                ]
-                for declaration in declarations:
-                    self._execute_action(declaration, room)
-                self.events.append(
-                    {
-                        "round": self.round_number,
-                        "type": "room",
-                        "room": room,
-                        "declarations": [
-                            declaration.action for declaration in declarations
-                        ],
-                    }
-                )
+        if self.config.race:
+            for room in rooms:
+                self._thieves_meet(room)
+        for _ in range(self.config.actions):
+            for room in rooms:
+                choices = [self._choose(self.players[pid], room) for pid in room]
+                for choice in choices:
+                    self._execute(choice, room)
+                self._send()
+                if self.over:
+                    return
 
-    def _choose_action(self, actor: Player, room: list[int]) -> Declaration:
-        others = [pid for pid in room if pid != actor.pid]
-        knowledge = actor.knowledge
-        # Sending information costs 2 gold, so bots never spend below that.
-        spare_gold = actor.gold - 2
-        if (
-            not actor.is_thief
-            and spare_gold < 0
-            and knowledge.exact_solution() is not None
-        ):
-            return Declaration(actor.pid, ACTION_TAX, self.rng.choice(others))
+    def _thieves_meet(self, room: list[int]) -> None:
+        """Two thieves in one room join forces when one knows the other.
 
-        # Searching shows the real item card. It is expensive, so bots only use
-        # it on a known thief or to settle a card that may have been false.
-        if spare_gold >= SEARCH_COST:
-            worth_searching = [
-                pid
-                for pid in others
-                if knowledge.unverified_items_of(pid)
-                or (
-                    knowledge.role_known.get(pid) == "dief"
-                    and pid not in knowledge.item_owner.values()
-                )
-            ]
-            if worth_searching:
-                return Declaration(
-                    actor.pid, ACTION_SEARCH, self.rng.choice(worth_searching)
-                )
+        A thief whose person card names the other can prove it with that card.
+        """
+        if self.config.thief_teams:
+            return
+        thieves = [pid for pid in room if self.players[pid].is_thief]
+        for first in thieves:
+            for second in thieves:
+                if first == second or self.players[first].book.role.get(second) != THIEF:
+                    continue
+                mine = next(group for group in self.thief_groups if first in group)
+                theirs = next(group for group in self.thief_groups if second in group)
+                if mine is not theirs:
+                    mine |= theirs
+                    self.thief_groups.remove(theirs)
 
-        weights: dict[str, float] = {ACTION_QUESTION: 0.55}
-        role_cost = self._rolecheck_cost()
-        unknown_roles = [pid for pid in others if pid not in knowledge.role_known]
-        if unknown_roles and (role_cost == 0 or spare_gold >= role_cost):
-            weights[ACTION_ROLECHECK] = 0.10 if self.round_number < 4 else 0.75
-        if actor.is_thief:
-            if not actor.theft_used:
-                weights[ACTION_STEAL] = 0.08 + 0.45 * self.config.thief_aggression
-        else:
-            weights[ACTION_TAX] = 0.10
+    def _share_thieves(self) -> None:
+        for group in self.thief_groups:
+            for _ in range(2):
+                for first in group:
+                    for second in group:
+                        if first != second:
+                            self.players[first].book.absorb(self.players[second].book)
 
-        action = self._weighted_choice(weights)
-        if action == ACTION_ROLECHECK:
-            return Declaration(actor.pid, action, self.rng.choice(unknown_roles))
-        if action in (ACTION_STEAL, ACTION_TAX):
-            # Gold is hidden; elites are the best bet because they start richer.
-            known_elites = [
-                pid for pid in others if knowledge.role_known.get(pid) == "elite"
-            ]
-            return Declaration(
-                actor.pid, action, self.rng.choice(known_elites or others)
+    # ------------------------------------------------------------ actions
+    def _may_steal(self) -> bool:
+        if not self.config.race:
+            return self.round >= self.config.round_limit
+        return self.alarm_round is not None or self.config.steal_when == "always"
+
+    def _guess_limit(self, thief: Player) -> int:
+        """He tries a room when no more than this many rooms are left."""
+        config = self.config
+        # Free as long as he can still pay for the right room afterwards,
+        # with the gold he has and the gold he can still steal.
+        reach = thief.gold
+        if self._may_steal():
+            reach += config.loot * (config.max_steals - thief.thefts)
+        spare = reach >= self._send_price(thief) + self._send_price(thief, 1)
+        return max(1, config.guess if spare else config.all_in)
+
+    def _send_price(self, thief: Player, ahead: int = 0) -> int:
+        """What his next room costs him, or the one after that."""
+        if thief.sends + ahead < self.config.thief_free_sends:
+            return 0
+        return self.config.thief_send
+
+    def _wants_loot(self, thief: Player) -> bool:
+        config = self.config
+        if not self._may_steal() or thief.thefts >= config.max_steals:
+            return False
+        if not config.race or self.alarm_round is not None or config.plan == "asap":
+            return True
+        if thief.pid in self.thief_sent or thief.gold >= self._send_price(thief):
+            return False
+        return len(thief.book.open_rooms()) <= self._guess_limit(thief)
+
+    def _gold_view(self, actor: Player) -> dict[int, int]:
+        """The gold of the others as far as this thief knows it."""
+        if self.config.gold_info == "open":
+            return {player.pid: player.gold for player in self.players}
+        return self.gold_notes.get(actor.pid, {})
+
+    def _loot_value(self, actor: Player, pid: int) -> int:
+        """How much a thief wants to rob this player: 0 is not at all."""
+        if actor.book.role.get(pid) == THIEF:
+            return 0
+        gold = self._gold_view(actor).get(pid)
+        if gold is None:
+            return 2
+        if gold < SEND_COST:
+            return 0
+        # Best is someone who cannot send any more after the theft.
+        return 3 if gold - self.config.loot < SEND_COST else 1
+
+    def _interest(self, actor: Player, pid: int) -> int:
+        if actor.is_thief and self.config.race:
+            # A thief in the race only wants location cards, and someone to rob.
+            card = int(pid not in actor.book.kind and actor.book.room() is None)
+            if self._wants_loot(actor):
+                return self._loot_value(actor, pid) + card
+            return 0 if self.alarm_round is not None else card
+        return actor.book.interest(pid)
+
+    def _room_score(self, chooser: Player, pid: int) -> float:
+        """How much the chooser wants to share a room with this player."""
+        score: float = self._interest(chooser, pid)
+        book = chooser.book
+        if self.config.race and not chooser.is_thief and book.role.get(pid) == THIEF:
+            # A known thief is after his location card. An elite goes to him
+            # to search him, or when nobody else has anything left to tell.
+            must_search = (
+                pid not in book.real_item
+                and not book.items_known()
+                and chooser.gold >= SEND_COST + SEARCH_COST
             )
-
-        target = self._most_interesting(actor, others)
-        item, location, suspect = self._best_question(actor, target)
-        return Declaration(actor.pid, action, target, item, location, suspect)
+            if not must_search:
+                score -= 0.5
+        return score
 
     def _most_interesting(self, actor: Player, candidates: Iterable[int]) -> int:
-        """The candidate the actor's notebook has the most open questions about."""
-        scores = {
-            pid: actor.knowledge.open_questions_about(pid) for pid in candidates
-        }
+        scores = {pid: self._interest(actor, pid) for pid in candidates}
         best = max(scores.values())
-        return self.rng.choice([pid for pid, score in scores.items() if score == best])
+        return self.rng.choice(sorted(pid for pid, score in scores.items() if score == best))
 
-    def _best_question(
-        self, actor: Player, target_pid: int
-    ) -> tuple[int, int, int | None]:
-        knowledge = actor.knowledge
-        unverified = knowledge.unverified_items_of(target_pid)
-        stolen = knowledge.proven_stolen_items()
-
-        # Name something the target may hold. If nothing is open in a category,
-        # name something he certainly lacks, so that "niets" stays informative.
-        def pick(candidates: list[int], excluded: list[int], total: int) -> int:
-            if candidates:
-                return self.rng.choice(candidates)
-            if excluded:
-                return self.rng.choice(excluded)
-            return self.rng.randrange(total)
-
-        item = pick(
-            [
-                candidate
-                for candidate in knowledge.candidate_items_for(target_pid)
-                if candidate not in unverified
-            ],
-            [
-                candidate
-                for candidate in range(self.config.item_count)
-                if (candidate, target_pid) in knowledge.item_not_owned
-                and candidate not in stolen
-            ],
-            self.config.item_count,
-        )
-        location = pick(
-            knowledge.candidate_locations_for(target_pid),
-            [
-                candidate
-                for candidate in range(self.config.location_count)
-                if (candidate, target_pid) in knowledge.location_not_owned
-            ],
-            self.config.location_count,
-        )
-        suspect = None
-        if self.config.suspect_cards:
-            suspect = pick(
-                knowledge.candidate_suspects_for(target_pid),
-                [
-                    candidate
-                    for candidate in range(self.config.number_of_players)
-                    if (candidate, target_pid) in knowledge.suspect_card_not_owned
-                ],
-                self.config.number_of_players,
+    def _choose(self, actor: Player, room: list[int]) -> tuple:
+        book = actor.book
+        others = [pid for pid in room if pid != actor.pid]
+        shows_line = self.config.search_shows_location
+        if actor.is_thief:
+            if (
+                self.config.race
+                and shows_line
+                and book.room() is None
+                and (
+                    self.config.thief_search_free
+                    or actor.gold - self._send_price(actor) >= SEARCH_COST
+                )
+            ):
+                # A thief with gold to spare buys a look at a location card.
+                unseen = [pid for pid in others if pid not in book.kind]
+                if unseen:
+                    return ("fouilleren", actor.pid, self.rng.choice(unseen))
+            # Stealing gives him away to the room, so he waits until it no
+            # longer matters: the last round, or in the race the alarm. An
+            # elite without gold can then no longer send.
+            if self._wants_loot(actor):
+                values = {pid: self._loot_value(actor, pid) for pid in others}
+                best = max(values.values(), default=0)
+                if best:
+                    victims = sorted(pid for pid, value in values.items() if value == best)
+                    return ("stelen", actor.pid, self.rng.choice(victims))
+        elif not book.items_known() or (shows_line and book.room() is None):
+            # With a town crier the gold that is left over is for bidding.
+            free_search = not self.config.crier
+            spare = actor.gold - SEND_COST - self.config.reserve
+            need_item = [
+                pid for pid in others if pid not in book.real_item and not book.items_known()
+            ]
+            need_line = [
+                pid
+                for pid in others
+                if shows_line and pid not in book.kind and book.room() is None
+            ]
+            unknown = sorted(set(need_item) | set(need_line))
+            # A known thief, or a card that may have been false: always worth it.
+            urgent = [
+                pid
+                for pid in need_item
+                if book.role.get(pid) == THIEF
+                or any(shower == pid for shower, _ in book.shown)
+            ]
+            if urgent and spare >= SEARCH_COST:
+                return ("fouilleren", actor.pid, self.rng.choice(urgent))
+            # Keep enough to search every thief whose item is still unknown.
+            unsearched = self.config.thieves - sum(
+                pid in book.real_item for pid in book.known_thieves()
             )
-        return item, location, suspect
+            if (
+                free_search
+                and unknown
+                and spare - SEARCH_COST * unsearched >= SEARCH_COST
+            ):
+                return ("fouilleren", actor.pid, self._most_interesting(actor, unknown))
+        target = self._most_interesting(actor, others)
+        return ("ondervragen", actor.pid, target, *self._question(actor, target))
 
-    def _execute_action(self, declaration: Declaration, room: list[int]) -> None:
-        actor = self.players[declaration.actor]
-        target = self.players[declaration.target]
-        cost = self._action_cost(declaration)
-        self.action_counts[declaration.action] += 1
-        if actor.gold < cost:
-            self.action_counts["vervallen_om_goud"] += 1
-            self._log(
-                "action_failed",
-                actor=actor.pid,
-                target=target.pid,
-                action=declaration.action,
-            )
-            return
-        if declaration.action == ACTION_TAX:
-            amount = min(1, target.gold)
-            actor.gold += amount
-            target.gold -= amount
-            self._expose_role(room, actor.pid, "elite")
-        elif declaration.action == ACTION_STEAL:
-            amount = min(2, target.gold)
-            actor.gold += amount
-            target.gold -= amount
-            actor.theft_used = True
-            self._expose_role(room, actor.pid, "dief")
-        elif declaration.action == ACTION_ROLECHECK:
-            actor.gold -= cost
-            target.gold += cost
-            actor.knowledge.record_role(target.pid, target.role)
-        elif declaration.action == ACTION_SEARCH:
-            # The target shows his real item card, never his false one.
-            actor.gold -= cost
-            target.gold += cost
-            for item in target.real_items:
-                actor.knowledge.record_exact_item(target.pid, item)
-        elif declaration.action == ACTION_QUESTION:
-            assert declaration.item is not None
-            assert declaration.location is not None
-            self._ask_card(
-                actor,
-                target,
-                declaration.item,
-                declaration.location,
-                declaration.suspect,
-                room,
-            )
+    def _question(
+        self, actor: Player, target: int
+    ) -> tuple[int, tuple[int, ...], int]:
+        book = actor.book
+        config = self.config
+
+        candidates = []
+        if target not in book.real_item:
+            candidates = [
+                item
+                for item in book.item_candidates(target)
+                if (target, item) not in book.shown
+            ]
+        if config.doubled and candidates:
+            # An item with one known holder: he may be the second.
+            holders = book.holders()
+            half = [
+                item
+                for item in candidates
+                if 0 < len(holders.get(item, ())) < config.item_copies
+            ]
+            candidates = half or candidates
+        item = self.rng.choice(candidates or range(config.items))
+
+        false = book.false_lines()
+
+        def open_line(group: tuple[int, ...]) -> int:
+            useful = [
+                line
+                for line in group
+                if target not in book.kind
+                and line not in book.true_lines
+                and line not in false
+                and (line, target) not in book.line_not
+            ]
+            return self.rng.choice(useful or group)
+
+        if config.location_question == "room":
+            lines: tuple[int, ...] = (open_line(WINGS), open_line(FLOORS))
         else:
-            raise AssertionError(f"onbekende actie {declaration.action}")
+            useful = [
+                line
+                for line in LINES
+                if target not in book.kind
+                and line not in book.true_lines
+                and line not in false
+                and (line, target) not in book.line_not
+            ]
+            lines = (self.rng.choice(useful or LINES),)
 
-    def _action_cost(self, declaration: Declaration) -> int:
-        if declaration.action == ACTION_SEARCH:
-            return SEARCH_COST
-        if declaration.action == ACTION_ROLECHECK:
-            return self._rolecheck_cost()
-        return 0
+        allowed = [
+            name for name in range(config.players) if config.own_name or name != actor.pid
+        ]
+        names = [
+            name
+            for name in allowed
+            if name not in book.name_holder
+            and target not in book.name_holder.values()
+            and (name, target) not in book.name_not
+        ]
+        if config.own_name and actor.pid in names:
+            # The holder of his own name has the same role as he has.
+            name = actor.pid
+        else:
+            name = self.rng.choice(names or allowed)
+        return item, lines, name
 
-    def _rolecheck_cost(self) -> int:
-        return {1: 3, 2: 2, 3: 1}.get(self.round_number, 0)
+    def _execute(self, choice: tuple, room: list[int]) -> None:
+        action, actor_pid, target_pid = choice[:3]
+        actor = self.players[actor_pid]
+        target = self.players[target_pid]
+        self.actions[action] += 1
+        if action == "stelen":
+            amount = min(self.config.loot, target.gold)
+            if self.config.loot_kept:
+                actor.gold += amount
+            target.gold -= amount
+            actor.thefts += 1
+            self.actions["gestolen_goud"] += amount
+            gang = next(
+                (group for group in self.thief_groups if actor.pid in group),
+                {actor.pid},
+            )
+            for member in gang:
+                notes = self.gold_notes.setdefault(member, {})
+                if amount < self.config.loot:
+                    notes[target.pid] = 0
+                elif target.pid in notes:
+                    notes[target.pid] = max(0, notes[target.pid] - amount)
+            if (
+                self.config.gold_info == "report"
+                and actor.gold >= self.config.players
+                and actor.pid not in self.gold_reports
+                and actor.pid in self.thief_sent
+            ):
+                # The loot pays for the list of everybody's gold.
+                actor.gold -= self.config.players
+                self.actions["overzicht"] += 1
+                self.gold_reports |= gang
+                for member in gang:
+                    self.gold_notes[member] = {
+                        player.pid: player.gold for player in self.players
+                    }
+            for pid in room:
+                if pid != actor.pid:
+                    self.players[pid].book.saw_role(actor.pid, THIEF)
+            self._log("stelen", actor=actor.pid, target=target.pid)
+        elif action == "fouilleren":
+            free = actor.is_thief and self.config.thief_search_free
+            cost = 0 if free else SEARCH_COST
+            if actor.gold < cost:
+                self.actions["vervallen"] += 1
+                return
+            actor.gold -= cost
+            actor.book.saw_real_item(target.pid, target.item)
+            if self.config.search_shows_location:
+                actor.book.saw_line(target.pid, target.line)
+            self._log("fouilleren", actor=actor.pid, target=target.pid)
+        else:
+            self._ask(actor, target, choice[3], choice[4], choice[5], room)
 
-    def _ask_card(
+    def _ask(
         self,
         actor: Player,
         target: Player,
         item: int,
-        location: int,
-        suspect: int | None,
+        lines: tuple[int, ...],
+        name: int,
         room: list[int],
     ) -> None:
-        real_options: list[tuple[str, int]] = []
-        if item in target.real_items:
-            real_options.append(("item", item))
-        if location in target.real_locations:
-            real_options.append(("location", location))
-        if suspect is not None and target.real_suspect == suspect:
-            real_options.append(("suspect", suspect))
+        real: list[tuple[str, int]] = []
+        if target.item == item:
+            real.append(("item", item))
+        if target.line in lines:
+            real.append(("line", target.line))
+        if not target.is_thief and target.name == name:
+            real.append(("name", name))
+        false: list[tuple[str, int]] = []
+        # Of the false cards of his gang a thief only shows the first.
+        if target.is_thief and item in target.false_items[:1]:
+            false.append(("item", item))
+        if target.is_thief and target.name == name:
+            false.append(("name", name))
 
-        shown: tuple[str, int, bool] | None = None
-        false_matches = target.is_thief and target.false_item == item
-        shows_false = (
-            false_matches and self.rng.random() < self.config.false_card_frequency
-        )
-        if shows_false:
-            shown = ("item", item, False)
-        elif real_options:
-            kind, value = self.rng.choice(real_options)
-            shown = (kind, value, True)
+        shown = None
+        # A thief may show a false card that fits, or keep it hidden.
+        if false and self.rng.random() < self.config.false_card_frequency:
+            shown = self.rng.choice(false)
+        elif real:
+            shown = self.rng.choice(real)
 
         witnesses = [self.players[pid] for pid in room if pid != target.pid]
         if shown is None:
-            self.action_counts["geen_kaart"] += 1
+            self.actions["niets"] += 1
             for observer in witnesses:
-                observer.knowledge.record_not_owned(
-                    target.pid, item, location, suspect
-                )
-                self.no_card_observation_count += 1
-            self._log(
-                "no_card",
-                actor=actor.pid,
-                target=target.pid,
-                item=item,
-                location=location,
-                suspect=suspect,
-                observers=[observer.pid for observer in witnesses],
-            )
+                observer.book.heard_nothing(target.pid, item, lines, name)
+            self._log("niets", actor=actor.pid, target=target.pid, item=item, name=name)
             return
-
-        kind, value, is_true = shown
-        if kind == "location":
-            actor.knowledge.record_exact_location(target.pid, value)
-        elif kind == "suspect":
-            actor.knowledge.record_exact_suspect(target.pid, value)
+        kind, value = shown
+        if kind == "item":
+            actor.book.saw_shown_item(target.pid, value)
+        elif kind == "line":
+            actor.book.saw_line(target.pid, value)
         else:
-            actor.knowledge.record_plain_item_seen(target.pid, value)
-
-        # A third player in the room sees that a card was shown, not which one.
+            actor.book.saw_name(target.pid, value)
         for observer in witnesses:
             if observer.pid != actor.pid:
-                observer.knowledge.record_plain_witness(
-                    target.pid, item, location, suspect
-                )
+                observer.book.saw_witness(target.pid, item, lines, name)
         self._log(
-            "card_shown",
-            actor=actor.pid,
-            target=target.pid,
-            item=item,
-            location=location,
-            suspect=suspect,
-            shown_kind=kind,
-            true_card=is_true,
-            observers=[pid for pid in room if pid != target.pid],
+            "getoond", actor=actor.pid, target=target.pid, item=item, name=name, shown=kind
         )
 
-    def _expose_role(self, room: list[int], pid: int, role: str) -> None:
-        for observer_pid in room:
-            if observer_pid != pid:
-                self.players[observer_pid].knowledge.record_role(pid, role)
-        if role == "dief" and pid not in self.public_unmasked:
-            # Theft exposes a thief only to the room, not to the entire table.
-            pass
-
+    # --------------------------------------------------------- town crier
     def _town_crier(self) -> None:
-        """Blind auction: the winning bidders each have one real card announced."""
-        bids = [
-            bid for bid in map(self._crier_bid, self.players) if bid is not None
-        ]
+        """Blind auction: the highest bids each have one real card announced."""
+        bids = []
+        # Allies agree who bids on whom.
+        claimed: dict[int, Counter[int]] = {}
+        for player in self.players:
+            if player.is_thief:
+                bid = self._thief_bid(player)
+            else:
+                claims = (
+                    Counter()
+                    if player.alliance is None
+                    else claimed.setdefault(player.alliance, Counter())
+                )
+                bid = self._elite_bid(player, claims)
+                if bid is not None:
+                    claims[bid[3]] += 1
+            if bid is not None:
+                bids.append(bid)
         announcements: list[tuple[str, int]] = []
-        for amount, _, pid, targets in winning_bids(bids, self.config.crier_slots):
+        announced_out: list[tuple[Player, int]] = []
+        for amount, _, pid, target in sorted(bids, reverse=True)[: self.config.crier_places]:
             buyer = self.players[pid]
-            target = self._most_interesting(buyer, targets)
-            cards = self.crier_cards[target]
-            if self.config.crier_memory:
-                cards = [
-                    card
-                    for card in cards
-                    if (target, card) not in self.crier_announced
-                ]
-                if not cards:
-                    # "Geen kaartje meer": the buyer keeps his bid.
-                    self.crier_exhausted[pid].add(target)
-                    continue
-            card = self.rng.choice(cards)
-            kind, value = card
+            # Every winner pays, also when there is no card left for him.
             buyer.gold -= amount
-            self.gold_spent += amount
-            self.crier_gold += amount
-            self.action_counts["omroep"] += 1
-            if (target, card) in self.crier_announced:
-                self.action_counts["omroep_herhaling"] += 1
-            self.crier_announced.add((target, card))
+            cards = [
+                card
+                for card in self.crier_cards[target]
+                if (target, card) not in self.announced
+            ]
+            if not cards:
+                self.actions["omroep_op"] += 1
+                announced_out.append((buyer, target))
+                continue
+            card = self.rng.choice(cards)
+            self.announced.add((target, card))
+            self.actions["omroep"] += 1
+            kind, value = card
             # Only the buyer learns whose card it is.
             if kind == "item":
-                buyer.knowledge.record_exact_item(target, value)
-            elif kind == "location":
-                buyer.knowledge.record_exact_location(target, value)
+                buyer.book.saw_real_item(target, value)
+                buyer.book.saw_role(target, ELITE)
+            elif kind == "line":
+                buyer.book.saw_line(target, value)
             else:
-                buyer.knowledge.record_exact_suspect(target, value)
+                buyer.book.saw_name(target, value)
+                buyer.book.saw_role(target, ELITE)
             announcements.append(card)
-            self._log(
-                "omroep", buyer=pid, target=target, kind=kind, value=value, bid=amount
-            )
-        # Announced together at the end of the step, without owner or buyer.
+        # Announced together, without owner or buyer.
         for kind, value in announcements:
             for player in self.players:
                 if kind == "item":
-                    player.knowledge.record_public_real_item(value)
-                elif kind == "location":
-                    player.knowledge.record_public_real_location(value)
+                    player.book.heard_item(value)
+                elif kind == "line":
+                    player.book.heard_line(value)
                 else:
-                    player.knowledge.record_role(value, "elite")
+                    player.book.saw_role(value, ELITE)
+        for buyer, target in announced_out:
+            buyer.book.announced_out.add(target)
 
-    def _crier_bid(
-        self, actor: Player
-    ) -> tuple[int, float, int, list[int]] | None:
-        """An elite's bid: gold is worth nothing to him once the game is over."""
-        knowledge = actor.knowledge
-        if actor.is_thief or knowledge.exact_solution() is not None:
+    def _elite_bid(
+        self, actor: Player, claimed: Counter[int]
+    ) -> tuple[int, float, int, int] | None:
+        book = actor.book
+        if book.solution() is not None:
             return None
-        # Keep 2 gold to send the solution and enough to search every thief
-        # whose real item is still unknown. Everything else is there to bid.
+        # Keep gold to send and to search every thief whose item is unknown.
         unsearched = self.config.thieves - sum(
-            pid in knowledge.item_owner.values()
-            for pid in knowledge.proven_thieves()
+            pid in book.real_item for pid in book.known_thieves()
         )
-        budget = actor.gold - 2 - SEARCH_COST * unsearched
+        budget = actor.gold - SEND_COST - SEARCH_COST * unsearched
         if budget < 1:
             return None
-        location_cards = self.config.real_location_cards_per_player
-        elite_cards = (
-            self.config.real_item_cards_per_player
-            + location_cards
-            + int(self.config.suspect_cards)
-        )
+        holding = set(book.name_holder.values())
         chances: dict[int, float] = {}
-        for pid in range(self.config.number_of_players):
-            if (
-                pid == actor.pid
-                or pid in self.crier_exhausted[actor.pid]
-                or knowledge.open_questions_about(pid) == 0
-            ):
+        for pid in range(self.config.players):
+            if pid == actor.pid or pid in book.announced_out:
                 continue
-            known = sum(owner == pid for owner in knowledge.location_owner.values())
-            if knowledge.role_known.get(pid) == "dief":
-                # Only a thief's location can be announced.
-                pool = location_cards
+            known = int(pid in book.kind)
+            if book.role.get(pid) == THIEF:
+                pool = 1
             else:
-                known += sum(owner == pid for owner in knowledge.item_owner.values())
-                known += sum(
-                    owner == pid for owner in knowledge.suspect_card_owner.values()
-                )
-                pool = elite_cards
-            if pool > known:
-                chances[pid] = (pool - known) / pool
+                known += int(pid in book.real_item) + int(pid in holding)
+                pool = 3
+            remaining = pool - known - claimed[pid]
+            if remaining > 0:
+                chances[pid] = remaining / pool
         if not chances:
             return None
-        # Choose whoever most likely yields a new card, and bid a larger share
-        # of the budget the closer the notebook is to the full solution.
-        best_chance = max(chances.values())
+        best = max(chances.values())
         return (
-            max(1, math.ceil(budget * knowledge.completion())),
+            max(1, math.ceil(budget * book.completion())),
             self.rng.random(),
             actor.pid,
-            [pid for pid, chance in chances.items() if chance == best_chance],
+            self._most_interesting(
+                actor, [pid for pid, chance in chances.items() if chance == best]
+            ),
         )
 
+    def _thief_bid(self, actor: Player) -> tuple[int, float, int, int] | None:
+        """A thief bids on a player of whom everything has been announced.
+
+        That costs him his bid, uses up a place and announces nothing.
+        """
+        if actor.gold < 1:
+            return None
+        book = actor.book
+        spent = {
+            pid
+            for pid in book.known_thieves()
+            if pid != actor.pid
+            and all((pid, card) in self.announced for card in self.crier_cards[pid])
+        }
+        targets = sorted(spent | (book.announced_out - {actor.pid}))
+        if not targets:
+            return None
+        criers_left = max(1, self.config.round_limit - self.round + 1)
+        return (
+            max(1, actor.gold // criers_left),
+            self.rng.random(),
+            actor.pid,
+            self.rng.choice(targets),
+        )
+
+    # --------------------------------------------------- allies and ending
+    def _form_alliances(self) -> None:
+        """Elites join forces once they are certain of each other."""
+        players = self.players
+
+        def share(members: list[int]) -> None:
+            for _ in range(2):
+                for first in members:
+                    for second in members:
+                        if first != second:
+                            players[first].book.absorb(players[second].book)
+
+        def trust(first: int, second: int) -> bool:
+            return (
+                players[first].book.role.get(second) == ELITE
+                and players[second].book.role.get(first) == ELITE
+            )
+
+        def has_room(members: list[int]) -> bool:
+            if len(members) < 2:
+                return True
+            return (
+                len(members) == 2
+                and self.config.trio_allowed
+                and all(len(other) <= 2 for other in self.alliances)
+            )
+
+        for members in self.alliances:
+            share(members)
+        changed = True
+        while changed:
+            changed = False
+            free = [p.pid for p in players if not p.is_thief and p.alliance is None]
+            for pid in free:
+                if players[pid].alliance is not None:
+                    continue
+                index = next(
+                    (
+                        index
+                        for index, members in enumerate(self.alliances)
+                        if has_room(members)
+                        and all(trust(pid, member) for member in members)
+                    ),
+                    None,
+                )
+                if index is None:
+                    other = next(
+                        (
+                            other
+                            for other in free
+                            if other != pid
+                            and players[other].alliance is None
+                            and trust(pid, other)
+                        ),
+                        None,
+                    )
+                    if other is None:
+                        continue
+                    index = len(self.alliances)
+                    self.alliances.append([other])
+                    players[other].alliance = index
+                self.alliances[index].append(pid)
+                players[pid].alliance = index
+                if self.first_alliance_round is None:
+                    self.first_alliance_round = self.round
+                share(self.alliances[index])
+                changed = True
+
+    def _send(self) -> None:
+        if self.over:
+            return
+        self._form_alliances()
+        if self.config.race:
+            self._share_thieves()
+        position = self.seating.index(self.sheriff) if self.sheriff is not None else 0
+        for pid in self.seating[position:] + self.seating[:position]:
+            player = self.players[pid]
+            if player.is_thief:
+                if self.config.race and pid not in self.thief_sent:
+                    self._thief_sends(player)
+                    if self.escaped:
+                        return
+                continue
+            if player.sent_round == self.round:
+                continue
+            solution = player.book.solution()
+            if solution is None:
+                continue
+            if player.gold < SEND_COST:
+                # He knows it all but cannot pay for sending.
+                self.blocked.add(pid)
+                continue
+            player.gold -= SEND_COST
+            player.sent_round = self.round
+            assert solution == (self.stolen_items, self.true_room, self.thief_ids)
+            self.winner = pid
+            self.solved_step = self.step
+            allies = [pid] if player.alliance is None else self.alliances[player.alliance]
+            self.winners = tuple(sorted(allies))
+            return
+
+    def _alarm_rounds(self) -> int:
+        return self.config.alarm + self.config.wrong_guess_alarm * self.actions["mis"]
+
+    def _thief_sends(self, player: Player) -> None:
+        """A thief sends the room as soon as he knows it, or tries one."""
+        config = self.config
+        cost = self._send_price(player)
+        if player.gold < cost or self.round <= max(player.sent_round, player.wait_until):
+            return
+        book = player.book
+        gang = next(group for group in self.thief_groups if player.pid in group)
+        room = book.room()
+        if room is None:
+            left = book.open_rooms()
+            if len(left) > self._guess_limit(player):
+                return
+            room = self.rng.choice(left)
+            self.actions["gok"] += 1
+        else:
+            assert room == self.true_room
+        player.gold -= cost
+        player.sends += 1
+        player.sent_round = self.round
+        if room != self.true_room:
+            self.actions["mis"] += 1
+            player.wait_until = self.round + config.wrong_guess_wait
+            if config.wrong_guess_public:
+                for other in self.players:
+                    other.book.heard_not_room(room)
+                    if other.pid != player.pid:
+                        other.book.saw_role(player.pid, THIEF)
+            else:
+                for member in gang:
+                    self.players[member].book.heard_not_room(room)
+            return
+        self.thief_sent.add(player.pid)
+        for member in gang:
+            for line in LINES:
+                if line not in room:
+                    self.players[member].book.heard_line(line)
+        done = (
+            config.race == "any"
+            or self.thief_sent == self.thief_ids
+            or (
+                config.race == "gang"
+                and any(group <= self.thief_sent for group in self.thief_groups)
+            )
+        )
+        if self.alarm_round is None and done:
+            self.alarm_round = self.round
+            if self._alarm_rounds() == 0 and self.round >= config.escape:
+                self.escaped = True
+
     def _note_milestones(self) -> None:
-        thieves = self.config.thieves
         checks = {
-            "locatie": lambda notes: len(notes.proven_true_locations()) == 1,
-            "dieven": lambda notes: len(notes.proven_thieves()) == thieves,
-            "voorwerpen": lambda notes: len(notes.proven_stolen_items()) == thieves,
+            "kamer": lambda book: book.room() is not None,
+            "dieven": lambda book: book.thieves_known(),
+            "voorwerpen": lambda book: book.items_known(),
         }
         for name, known in checks.items():
             if self.milestones[name] is None and any(
-                known(player.knowledge)
-                for player in self.players
-                if not player.is_thief
+                known(player.book) for player in self.players if not player.is_thief
             ):
-                self.milestones[name] = self.round_number
+                self.milestones[name] = self.round
 
-    def _send_information(self) -> None:
-        assert self.sheriff is not None
-        for pid in self._table_order():
-            player = self.players[pid]
-            if player.gold < 2:
-                continue
-            if player.is_thief:
-                self._thief_tip(player)
-            else:
-                self._elite_guess(player)
-            if self.elite_winner is not None:
-                return
-
-    def _talk_at_table(self) -> None:
-        for source in self.players:
-            # Optional model of honest table talk. A thief has no reason to hand
-            # out true facts, so only elites share.
-            if source.is_thief:
-                continue
-            if self.rng.random() >= self.config.communication_rate:
-                continue
-            targets = [player.pid for player in self.players if player.pid != source.pid]
-            target = self.players[self.rng.choice(targets)]
-            facts: list[tuple[str, int, int | str]] = []
-            for item, owner in source.knowledge.item_owner.items():
-                if target.knowledge.item_owner.get(item) != owner:
-                    facts.append(("item", item, owner))
-            for location, owner in source.knowledge.location_owner.items():
-                if target.knowledge.location_owner.get(location) != owner:
-                    facts.append(("location", location, owner))
-            for pid, role in source.knowledge.role_known.items():
-                # "I am an elite" proves nothing: a thief would say the same.
-                if pid != source.pid and target.knowledge.role_known.get(pid) != role:
-                    facts.append(("role", pid, role))
-            if not facts:
-                continue
-            kind, value, evidence = self.rng.choice(facts)
-            if kind == "item":
-                target.knowledge.record_exact_item(int(evidence), value)
-            elif kind == "location":
-                target.knowledge.record_exact_location(int(evidence), value)
-            else:
-                target.knowledge.record_role(value, str(evidence))
-            self.action_counts["informatie_delen"] += 1
-            self._log(
-                "trusted_information",
-                source=source.pid,
-                target=target.pid,
-                kind=kind,
-                value=value,
-                evidence=evidence,
-            )
-
-    def _elite_guess(self, player: Player) -> None:
-        solution = player.knowledge.exact_solution()
-        if solution is None:
-            return
-        confidence = 1.0
-        player.gold -= 2
-        self.gold_spent += 2
-        stolen, location, thieves = solution
-        correct = (
-            stolen == self.stolen_items
-            and location == self.true_location
-            and thieves == self.thief_ids
-        )
-        if correct:
-            self.elite_winner = player.pid
-            self._log(
-                "elite_win",
-                actor=player.pid,
-                confidence=confidence,
-            )
-        else:
-            self.wrong_guess_count += 1
-            self._log(
-                "wrong_guess",
-                actor=player.pid,
-                guessed_items=sorted(stolen),
-                guessed_location=location,
-                guessed_thieves=sorted(thieves),
-            )
-
-    def _thief_tip(self, player: Player) -> None:
-        # Like the elites, a thief only sends what his notebook proves.
-        knowledge = player.knowledge
-        choices: list[tuple[int, str, int]] = []
-        for thief in sorted(
-            knowledge.proven_thieves()
-            - {player.pid}
-            - self.public_unmasked
-            - player.claimed_thieves
-        ):
-            reward = UNMASK_REWARDS[self.config.thieves][len(self.public_unmasked)]
-            choices.append((reward, "dief", thief))
-        if not player.claimed_location and knowledge.public_location is None:
-            for location in knowledge.proven_true_locations():
-                choices.append((4, "locatie", location))
-        for item in sorted(
-            knowledge.proven_stolen_items()
-            - knowledge.public_stolen_items
-            - {player.false_item}
-            - player.claimed_items
-        ):
-            choices.append((4, "voorwerp", item))
-
-        if not choices:
-            return
-        best_reward = max(reward for reward, _, _ in choices)
-        best = [choice for choice in choices if choice[0] == best_reward]
-        _, kind, value = self.rng.choice(best)
-        player.gold -= 2
-        self.gold_spent += 2
-        self.tip_counts[f"{kind}_poging"] += 1
-
-        correct = False
-        reward = 0
-        if kind == "dief":
-            player.claimed_thieves.add(value)
-            correct = value in self.thief_ids
-            if correct:
-                self._unmask(value)
-                reward = UNMASK_REWARDS[self.config.thieves][
-                    len(self.public_unmasked) - 1
-                ]
-        elif kind == "locatie":
-            player.claimed_location = True
-            correct = value == self.true_location
-            reward = 4
-        elif kind == "voorwerp":
-            player.claimed_items.add(value)
-            correct = value in self.stolen_items
-            reward = 4
-
-        if correct:
-            # All gold is one balance: a reward can be spent, taxed and stolen.
-            player.gold += reward
-            player.rewards += reward
-            self.tip_counts[f"{kind}_juist"] += 1
-            if kind != "dief":
-                self.secret_tips.add((kind, value, player.pid))
-                if self.public_facts_released:
-                    self._publish_fact(kind, value)
-        self._log(
-            "thief_tip",
-            actor=player.pid,
-            kind=kind,
-            value=value,
-            correct=correct,
-            reward=reward if correct else 0,
-            public=self.public_facts_released and correct,
-        )
-
-    def _unmask(self, pid: int) -> None:
-        if pid in self.public_unmasked:
-            raise AssertionError("een dief kan niet tweemaal openbaar worden")
-        self.public_unmasked.add(pid)
-        self.public_unmasked_round[pid] = self.round_number
-        self.players[pid].public_round = self.round_number
-        observation = {"type": "public_thief", "pid": pid, "round": self.round_number}
-        self.events.append(observation)
-        for player in self.players:
-            player.knowledge.record_role(pid, "dief")
-        if len(self.public_unmasked) == self.config.thieves:
-            self.public_facts_released = True
-            self.facts_public_round = self.round_number
-            for kind, value, _ in sorted(self.secret_tips):
-                self._publish_fact(kind, value)
-
-    def _publish_fact(self, kind: str, value: int) -> None:
-        for player in self.players:
-            if kind == "locatie":
-                player.knowledge.record_public_location(value)
-            elif kind == "voorwerp":
-                player.knowledge.record_public_item(value)
-        self.events.append(
-            {"round": self.round_number, "type": f"public_{kind}", "value": value}
-        )
-
-    def _thief_winners(self) -> list[int]:
-        thieves = [self.players[pid] for pid in self.thief_ids]
-        maximum = max(player.gold for player in thieves)
-        tied = [player for player in thieves if player.gold == maximum]
-        unmasked_keys = [
-            (
-                self.round_number + 1
-                if player.public_round is None
-                else player.public_round
-            )
-            for player in tied
-        ]
-        latest_unmasked = max(unmasked_keys)
-        return sorted(
-            player.pid
-            for player, key in zip(tied, unmasked_keys)
-            if key == latest_unmasked
-        )
-
-    def _assert_invariants(self) -> None:
+    def _assert_sound(self) -> None:
+        """Everything a notebook claims must be true in this game."""
+        true_lines = {player.line for player in self.players}
         for player in self.players:
             assert player.gold >= 0
-        rewards = sum(player.rewards for player in self.players)
-        assert self.initial_gold - self.gold_spent + rewards == sum(
-            player.gold for player in self.players
-        )
-        # Soundness: everything a notebook claims must be true in this game.
-        elite_items = {
-            item
-            for player in self.players
-            if not player.is_thief
-            for item in player.real_items
-        }
-        real_locations = {
-            location for player in self.players for location in player.real_locations
-        }
-        for player in self.players:
-            knowledge = player.knowledge
-            assert knowledge.public_real_items <= elite_items
-            assert knowledge.public_real_locations <= real_locations
-            for item, owner in knowledge.item_owner.items():
-                assert item in self.players[owner].real_items
-            for item, pid in knowledge.item_not_owned:
-                assert item not in self.players[pid].real_items
-            for location, owner in knowledge.location_owner.items():
-                assert location in self.players[owner].real_locations
-            for location, pid in knowledge.location_not_owned:
-                assert location not in self.players[pid].real_locations
-            for suspect, holder in knowledge.suspect_card_owner.items():
-                assert self.players[holder].real_suspect == suspect
-            for suspect, pid in knowledge.suspect_card_not_owned:
-                assert self.players[pid].real_suspect != suspect
-            for pid, role in knowledge.role_known.items():
+            book = player.book
+            for pid, role in book.role.items():
                 assert self.players[pid].role == role
-            assert knowledge.proven_stolen_items() <= self.stolen_items
-            assert knowledge.proven_true_locations() <= {self.true_location}
+            for pid, item in book.real_item.items():
+                assert self.players[pid].item == item
+            for item, pid in book.item_not:
+                assert self.players[pid].item != item
+            assert book.stolen <= self.stolen_items
+            for pid, line in book.kind.items():
+                assert self.players[pid].line == line
+            for line, pid in book.line_not:
+                assert self.players[pid].line != line
+            assert book.true_lines <= true_lines
+            assert book.public_real <= {p.item for p in self.players if not p.is_thief}
+            for name, pid in book.name_holder.items():
+                assert self.players[pid].name == name
+            for name, pid in book.name_not:
+                assert self.players[pid].name != name
+        for members in self.alliances:
+            assert not any(self.players[pid].is_thief for pid in members)
 
-    def _weighted_choice(self, weights: dict[str, float]) -> str:
-        options = [(name, max(0.0, weight)) for name, weight in weights.items()]
-        choices = [name for name, weight in options if weight > 0]
-        total = sum(weight for _, weight in options)
-        draw = self.rng.random() * total
-        cumulative = 0.0
-        for name, weight in options:
-            cumulative += weight
-            if weight > 0 and draw <= cumulative:
-                return name
-        return choices[-1]
-
-    def _log(self, event_type: str, **values: Any) -> None:
-        if not self.config.verbose:
-            return
-        self.events.append({"round": self.round_number, "type": event_type, **values})
+    def _log(self, kind: str, **values: Any) -> None:
+        if self.config.verbose:
+            self.events.append({"round": self.round, "type": kind, **values})
 
 
 def run_game(config: GameConfig, seed: int) -> GameResult:
     return Game(config, seed).run()
 
 
-def percentile(values: list[float], percentage: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    rank = min(len(ordered) - 1, math.ceil(len(ordered) * percentage / 100) - 1)
-    return ordered[rank]
-
-
-def _mean(values: Iterable[float]) -> float:
-    values = list(values)
-    return statistics.mean(values) if values else 0.0
-
-
-def summarize(results: list[GameResult]) -> dict[str, Any]:
+def summarize(results: list[GameResult], config: GameConfig) -> dict[str, Any]:
     games = len(results)
-    rounds = [float(result.rounds) for result in results]
-    won = [result.rounds for result in results if result.winner == "elite"]
-    gold = [values for result in results for values in result.final_gold.values()]
-    elite_gold = [values["gold"] for values in gold if values["role"] == "elite"]
-    thief_gold = [values for values in gold if values["role"] == "dief"]
+    solved = [result.solved_round for result in results if result.solved_round]
 
-    def per_game(counts: str, key: str) -> float:
-        return _mean(getattr(result, counts)[key] for result in results)
+    def mean(values: Iterable[float]) -> float | None:
+        values = list(values)
+        return statistics.mean(values) if values else None
 
-    def milestone(name: str) -> float:
-        return _mean(
+    def milestone(name: str) -> float | None:
+        return mean(
             result.milestones[name]
             for result in results
             if result.milestones[name] is not None
         )
 
+    elites = config.elites
+    allied = [sum(len(members) for members in result.alliances) for result in results]
     return {
         "games": games,
-        "elite_win_rate": len(won) / games,
-        "mean_rounds": statistics.mean(rounds),
-        "median_rounds": statistics.median(rounds),
-        "rounds_p90": percentile(rounds, 90),
-        "within_6_rounds": sum(value <= 6 for value in won) / games,
-        "within_8_rounds": sum(value <= 8 for value in won) / games,
-        "within_10_rounds": sum(value <= 10 for value in won) / games,
-        "location_known_round": milestone("locatie"),
-        "thieves_known_round": milestone("dieven"),
-        "items_known_round": milestone("voorwerpen"),
-        "mean_first_unmasked_round": _mean(
-            result.first_unmasked_round
-            for result in results
-            if result.first_unmasked_round is not None
+        "thieves": config.thieves,
+        "items": config.items,
+        "doubled": config.doubled,
+        "room_actions": config.actions,
+        "elite_gold": config.elite_start_gold,
+        "median_solved_round": statistics.median(solved) if solved else None,
+        "unsolved_rate": 1 - len(solved) / games,
+        "crier": config.crier,
+        "race": config.race,
+        "alarm_rounds": config.alarm,
+        "elite_win_rate": sum(result.outcome == "elite" for result in results) / games,
+        "thief_escape_rate": sum(result.outcome == "dieven" for result in results) / games,
+        "median_decided_round": (
+            statistics.median(
+                result.decided_round for result in results if result.decided_round
+            )
+            if any(result.decided_round for result in results)
+            else None
         ),
-        "all_thieves_public_rate": sum(
-            result.facts_public_round is not None for result in results
-        )
-        / games,
-        "public_thief_rate": statistics.mean(
-            len(result.public_thieves) / RULES[result.player_count][0]
-            for result in results
-        ),
-        "mean_knowledge_completion": statistics.mean(
-            result.final_knowledge_completion for result in results
-        ),
-        "mean_wrong_guesses": statistics.mean(
-            result.wrong_guess_count for result in results
-        ),
-        "mean_no_card_observations": statistics.mean(
-            result.no_card_observation_count for result in results
-        ),
-        "elite_gold_mean": _mean(elite_gold),
-        "elite_broke_rate": sum(value < 2 for value in elite_gold) / len(elite_gold),
-        "thief_gold_mean": _mean(values["gold"] for values in thief_gold),
-        "thief_rewards_mean": _mean(values["rewards"] for values in thief_gold),
-        "mean_thief_winner_gold": _mean(
-            max(result.final_gold[pid]["gold"] for pid in result.thief_winner)
-            for result in results
-        ),
-        "crier_gold_per_game": _mean(result.crier_gold for result in results),
-        "actions_per_game": {
-            name: per_game("action_counts", name)
-            for name in (
-                ACTION_QUESTION,
-                ACTION_SEARCH,
-                ACTION_ROLECHECK,
-                ACTION_STEAL,
-                ACTION_TAX,
-                "omroep",
-                "omroep_herhaling",
+        # The thieves win when the banquet ends after this round. With a town
+        # crier "3-" means: after the rooms of round 3, without its town crier.
+        "thief_win_rate_by_rounds": {
+            f"{limit}{suffix}": sum(
+                result.solved_step is None or result.solved_step > 2 * limit - back
+                for result in results
+            )
+            / games
+            for limit in range(1, config.horizon + 1)
+            for suffix, back in (
+                (("-", 1), ("", 0)) if config.crier else (("", 1),)
             )
         },
-        "tips_per_game": {
-            kind: per_game("tip_counts", f"{kind}_juist")
-            for kind in ("dief", "locatie", "voorwerp")
+        "room_known_round": milestone("kamer"),
+        "thieves_known_round": milestone("dieven"),
+        "items_known_round": milestone("voorwerpen"),
+        "first_alliance_round": mean(
+            result.first_alliance_round
+            for result in results
+            if result.first_alliance_round is not None
+        ),
+        "elites_in_alliance_rate": statistics.mean(allied) / elites,
+        "elite_gold_end": mean(gold for result in results for gold in result.elite_gold),
+        "actions_per_game": {
+            name: sum(result.actions[name] for result in results) / games
+            for name in (
+                "ondervragen",
+                "niets",
+                "fouilleren",
+                "stelen",
+                "gestolen_goud",
+                "overzicht",
+                "gok",
+                "geblokkeerd",
+                "omroep",
+                "omroep_op",
+            )
         },
     }
 
 
-def _print_report(report: dict[str, dict[str, Any]]) -> None:
-    print("\nTEMPO - rondes tot een elite de juiste oplossing verstuurt")
-    print(
-        "spelers | gewonnen | mediaan | p90 | <=6 | <=8 | <=10 | "
-        "eerste elite kent locatie / dieven / voorwerpen (gem. ronde)"
-    )
+def print_report(report: dict[str, dict[str, Any]], limits: range) -> None:
+    def rate(value: float) -> str:
+        return f"{value:>4.0%}"
+
+    def number(value: float | None) -> str:
+        return "   -" if value is None else f"{value:>4.1f}"
+
+    racing = any(row["race"] for row in report.values())
+    if not racing:
+        print("\nDIEVEN WINNEN als het banket na zoveel rondes eindigt")
+        print(
+            "spelers | acties | voorwerpen | mediaan | "
+            + " | ".join(f"{r:>3}r" for r in limits)
+        )
+    for players, row in report.items():
+        if racing:
+            break
+        median = row["median_solved_round"]
+        wins = row["thief_win_rate_by_rounds"]
+        print(
+            f"{players:>7} | {row['room_actions']:>6} | "
+            f"{row['items']:>3}{' dubbel' if row['doubled'] else ' enkel '} | "
+            f"{'   -' if median is None else f'{median:>4.0f}'}    | "
+            + " | ".join(
+                (f"{wins[f'{r}-']:>3.0%}/" if row["crier"] else "") + rate(wins[str(r)]).strip().rjust(3)
+                for r in limits
+            )
+        )
+    if any(row["race"] for row in report.values()):
+        print("\nRACE - wie is het eerst klaar")
+        print(
+            "spelers | dieven | alarmrondes | elitegoud | voorwerpen | elite wint | "
+            "dieven winnen | geen van beide | beslist in ronde (mediaan)"
+        )
+        for players, row in report.items():
+            open_rate = abs(1 - row["elite_win_rate"] - row["thief_escape_rate"])
+            decided = row["median_decided_round"]
+            print(
+                f"{players:>7} | {row['thieves']:>6} | {row['alarm_rounds']:>11} | "
+                f"{row['elite_gold']:>9} | {row['items']:>10} | {row['elite_win_rate']:>10.0%} | "
+                f"{row['thief_escape_rate']:>13.0%} | {open_rate:>14.0%} | "
+                f"{'-' if decided is None else f'{decided:.0f}'}"
+            )
+    print("\nTEMPO - gemiddelde ronde waarin de eerste elite dit weet")
+    print("spelers | kamer | dieven | voorwerpen | eerste bondgenootschap | elites met bondgenoot")
     for players, row in report.items():
         print(
-            f"{players:>7} | {row['elite_win_rate']:>8.0%} | "
-            f"{row['median_rounds']:>7.0f} | {row['rounds_p90']:>3.0f} | "
-            f"{row['within_6_rounds']:>4.0%} | {row['within_8_rounds']:>4.0%} | "
-            f"{row['within_10_rounds']:>4.0%} | {row['location_known_round']:>5.1f} / "
-            f"{row['thieves_known_round']:>4.1f} / {row['items_known_round']:>4.1f}"
+            f"{players:>7} | {number(row['room_known_round'])}  | "
+            f"{number(row['thieves_known_round'])}   | {number(row['items_known_round'])}       | "
+            f"{number(row['first_alliance_round'])}                   | "
+            f"{row['elites_in_alliance_rate']:>4.0%}"
         )
-
-    print("\nGOUD - gemiddeld aan het eind van het spel")
-    print(
-        "spelers | elite goud | elites <2 goud | dief goud | dief beloningen | "
-        "rijkste dief | geboden bij omroeper (per spel)"
-    )
-    for players, row in report.items():
-        print(
-            f"{players:>7} | {row['elite_gold_mean']:>10.1f} | "
-            f"{row['elite_broke_rate']:>14.0%} | {row['thief_gold_mean']:>9.1f} | "
-            f"{row['thief_rewards_mean']:>15.1f} | "
-            f"{row['mean_thief_winner_gold']:>12.1f} | {row['crier_gold_per_game']:>6.1f}"
-        )
-
     print("\nACTIES - gemiddeld per spel")
     print(
-        "spelers | vragen | fouilleren | rolcheck | stelen | belasting | "
-        "omroepen (herhaald) | verklikt dief / locatie / voorwerp | "
-        "1e dief openbaar (ronde) | alle dieven openbaar"
+        "spelers | vragen | waarvan niets | fouilleren | stelen | omroepen (+ niets over) | "
+        "elitegoud start -> eind"
     )
     for players, row in report.items():
         actions = row["actions_per_game"]
-        tips = row["tips_per_game"]
         print(
-            f"{players:>7} | {actions[ACTION_QUESTION]:>6.1f} | "
-            f"{actions[ACTION_SEARCH]:>10.1f} | {actions[ACTION_ROLECHECK]:>8.1f} | "
-            f"{actions[ACTION_STEAL]:>6.1f} | {actions[ACTION_TAX]:>9.1f} | "
-            f"{actions['omroep']:>8.1f} ({actions['omroep_herhaling']:>4.1f}) | "
-            f"{tips['dief']:>4.1f} / {tips['locatie']:>4.1f} / {tips['voorwerp']:>4.1f} | "
-            f"{row['mean_first_unmasked_round']:>6.1f} | "
-            f"{row['all_thieves_public_rate']:>5.0%}"
+            f"{players:>7} | {actions['ondervragen']:>6.1f} | {actions['niets']:>13.1f} | "
+            f"{actions['fouilleren']:>10.1f} | {actions['stelen']:>6.1f} | "
+            f"{actions['omroep']:>8.1f} (+{actions['omroep_op']:>4.1f})        | "
+            f"{row['elite_gold']:>3} -> {number(row['elite_gold_end'])}"
         )
 
 
 def _self_test() -> None:
-    for player_count, rule in RULES.items():
-        thieves, items, locations, thief_gold, elite_gold, room_size = rule
-        assert thieves == min(3, max(2, player_count // 3))
-        assert items == player_count + thieves
-        assert locations == player_count + 1
-        assert room_size in (2, 3)
-        assert thief_gold > 0 and elite_gold > thief_gold
-        for reward_index in range(thieves):
-            assert UNMASK_REWARDS[thieves][reward_index] >= 3
-    # Lots decide a tie for the last places, unless nobody bid more.
-    assert winning_bids([(3, 0.5, "a"), (2, 0.5, "b"), (1, 0.5, "c")], 2) == [
-        (3, 0.5, "a"),
-        (2, 0.5, "b"),
-    ]
-    assert winning_bids(
-        [(3, 0.1, "a"), (1, 0.2, "b"), (1, 0.9, "c"), (1, 0.5, "d")], 2
-    ) == [(3, 0.1, "a"), (1, 0.9, "c")]
-    assert winning_bids(
-        [(2, 0.1, "a"), (2, 0.2, "b"), (2, 0.3, "c"), (1, 0.9, "d")], 2
-    ) == [(2, 0.3, "c"), (2, 0.2, "b"), (2, 0.1, "a")]
-    knowledge = KnowledgeState(4, 6, 5, 2)
-    knowledge.record_not_owned(1, 3, 4)
-    assert (3, 1) in knowledge.item_not_owned
-    assert (4, 1) in knowledge.location_not_owned
-    knowledge.record_exact_item(2, 3)
-    try:
-        knowledge.record_exact_item(1, 3)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("tegenstrijdige itemeigenaar werd niet afgewezen")
+    # Two players with the same item are elites, and the item is real.
+    book = Notebook(8, 2, 7, 5, True)
+    book.own(0, ELITE, 0, 0, 1, None)
+    book.saw_shown_item(3, 0)
+    assert book.real_item[3] == 0 and book.role[3] == ELITE
+    # An elite's item is on exactly two cards.
+    assert (0, 5) not in book.item_not and 0 not in book.item_candidates(5)
 
-    # Three "niets" answers prove the answer, because I know my own cards.
-    # My person card names player 1, so both elites are known from the start.
-    notes = KnowledgeState(4, 6, 5, 2, suspect_cards_enabled=True)
-    notes.record_own_cards(0, [0], [0], 1)
-    assert notes.proven_thieves() == {2, 3}
-    for other in (1, 2, 3):
-        notes.record_not_owned(other, 5, 4, 3)
-    assert notes.proven_stolen_items() == {5}
-    assert notes.proven_true_locations() == {4}
+    # A second item from the same player is his false card.
+    book = Notebook(6, 2, 8, 6, False)
+    book.own(0, ELITE, 0, 0, 1, None)
+    book.saw_real_item(4, 3)
+    book.saw_shown_item(4, 5)
+    assert book.role[4] == THIEF and book.stolen == {5}
 
-    # Caught: a second item card from a player whose real item is known.
-    caught = KnowledgeState(5, 7, 6, 2, suspect_cards_enabled=True)
-    caught.record_own_cards(0, [0], [0], 0)
-    caught.record_exact_item(1, 1)
-    caught.record_plain_item_seen(1, 2)
-    assert caught.proven_stolen_items() == {2}
-    assert caught.role_known[1] == "dief"
+    # Two wings and two floors that are on a card leave one room.
+    book = Notebook(6, 2, 8, 6, False)
+    book.own(0, ELITE, 0, 0, 1, None)
+    book.saw_line(1, 2)
+    assert book.room() is None
+    book.saw_line(2, 3)
+    book.saw_line(3, 5)
+    assert book.room() == (1, 4)
 
-    # A third player works out which unseen card was shown.
-    witness = KnowledgeState(5, 7, 6, 2, suspect_cards_enabled=True)
-    witness.record_own_cards(0, [0], [0], 0)
-    witness.record_not_owned(1, 6, 2, 4)
-    witness.record_plain_witness(1, 3, 2, 4)
-    assert (3, 1) in witness.tentative_cards
-    assert (3, 2) in witness.item_not_owned
-    witness.record_role(1, "elite")
-    assert witness.item_owner[3] == 1
+    # "Niets" about a name only binds an elite; a thief may hide his card.
+    book = Notebook(6, 2, 8, 6, False)
+    book.own(0, ELITE, 0, 0, 1, None)
+    book.heard_nothing(2, 4, (1,), 3)
+    assert (4, 2) in book.item_not and (1, 2) in book.line_not
+    assert (3, 2) not in book.name_not
+    book.saw_name(2, 3)
+    assert book.role[2] == THIEF and book.role[3] == THIEF
 
-    # Showing a person card proves that the holder is an elite as well.
-    holder = KnowledgeState(6, 8, 7, 2, suspect_cards_enabled=True)
-    holder.record_own_cards(0, [0], [0], 0)
-    holder.record_exact_suspect(1, 2)
-    assert holder.role_known[1] == "elite" and holder.role_known[2] == "elite"
+    # The person card of an elite names an elite.
+    assert book.role[1] == ELITE
 
-    # Town crier: an announced item is never a thief's, and once every real
-    # item is accounted for the rest is stolen.
-    crier = KnowledgeState(4, 6, 5, 2, suspect_cards_enabled=True)
-    crier.record_own_cards(0, [0], [0], 0)
-    crier.record_role(2, "dief")
-    crier.record_public_real_item(1)
-    assert (1, 2) in crier.item_not_owned
-    crier.record_exact_item(2, 2)
-    crier.record_exact_item(3, 3)
-    assert crier.proven_stolen_items() == {4, 5}
-    assert crier.item_owner[1] == 1
-    assert crier.proven_thieves() == {2, 3}
-
-    assert not GameConfig(6).crier_memory and GameConfig(7).crier_memory
-    for seed in range(5):
-        result = run_game(GameConfig(12, max_rounds=3), seed)
-        assert result.rounds <= 3
-        assert all(
-            values["gold"] >= 0
-            for values in result.final_gold.values()
-        )
-    for remembers in (False, True):
-        played = run_game(
-            GameConfig(7, max_rounds=8, crier_remembers=remembers, verbose=True), 123
-        )
-        assert played.action_counts[ACTION_QUESTION] and played.action_counts["omroep"]
-        assert remembers == (played.action_counts["omroep_herhaling"] == 0)
+    for players in RULES:
+        for doubled in (99, 4):
+            for question in ("line", "room"):
+                for seed in range(6):
+                    config = GameConfig(
+                        players,
+                        double_from=doubled,
+                        location_question=question,
+                        own_name=seed % 2 == 0,
+                        crier=seed % 3 == 0,
+                        race=("", "any", "all")[seed % 3] if seed < 3 else "",
+                        alarm_rounds=seed % 2,
+                        thieves_know=seed == 1,
+                        thieves_same_line=seed in (1, 4),
+                        thief_teams=("", "none", "pairs")[seed % 3] if seed != 1 else "",
+                        item_copies=2 + seed % 2,
+                        steals=seed % 3,
+                        steal_amount=(None, 2, 5)[seed % 3],
+                        gold_info=("open", "hidden", "report")[seed % 3],
+                        steal_when=("alarm", "always")[seed % 2],
+                        steal_plan=("asap", "need")[seed % 3 % 2],
+                        wrong_guess_public=seed % 3 == 0,
+                        thief_search_free=seed % 2 == 0,
+                        false_items=("own", "shared", "both")[seed % 3],
+                        thief_real_pair=seed % 2 == 1,
+                        loot_kept=seed % 3 == 0,
+                        wrong_guess_wait=seed % 2,
+                        escape_round=(None, 4)[seed % 2],
+                        wrong_guess_alarm=seed % 3 % 2,
+                        thief_guess=(0, 3, 9)[seed % 3],
+                        thief_all_in=(0, 2)[seed % 2],
+                        thief_free_sends=seed % 2,
+                        thief_send_cost=(None, 4)[seed % 2],
+                        theft_reserve=(None, 2, 6)[seed % 3],
+                        search_shows_location=seed in (2, 5),
+                        verbose=True,
+                    )
+                    game = Game(config, seed)
+                    kinds = Counter(player.line for player in game.players)
+                    assert len(kinds) == 4
+                    if config.thieves_same_line and config.elites >= SAME_LINE_ELITES:
+                        assert len({p.line for p in game.players if p.is_thief}) == 1
+                    else:
+                        assert max(kinds.values()) - min(kinds.values()) <= 1
+                    assert not set(kinds) & set(game.true_room)
+                    items = Counter(player.item for player in game.players)
+                    if config.doubled:
+                        for player in game.players:
+                            if player.is_thief and config.thief_real_pair:
+                                continue
+                            assert (items[player.item] == 1) == player.is_thief
+                    else:
+                        assert set(items.values()) == {1}
+                    assert len(items) == config.real_labels
+                    result = game.run()
+                    if result.solved_round is not None:
+                        assert not any(game.players[pid].is_thief for pid in result.winners)
+                    assert result.outcome != "dieven" or config.race
+                    if not config.own_name:
+                        assert all(
+                            event["name"] != event["actor"]
+                            for event in result.events
+                            if event["type"] in ("niets", "getoond")
+                        )
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Simuleer Elites of Nottingham volgens de actuele spelregels."
+        description="Simulatie van de plattegrondvariant van Elites of Nottingham."
     )
     parser.add_argument("--players", type=int, nargs="+", default=list(RULES))
-    parser.add_argument("--games", type=int, default=100)
-    parser.add_argument(
-        "--rounds",
-        type=int,
-        default=0,
-        help=(
-            "Optionele meetcut-off. 0 is de standaard: speel door tot een elite "
-            "de exacte oplossing heeft."
-        ),
-    )
-    parser.add_argument(
-        "--item-cards",
-        type=int,
-        default=1,
-        help="Aantal echte voorwerpkaarten per speler.",
-    )
-    parser.add_argument(
-        "--location-cards",
-        type=int,
-        default=1,
-        help="Aantal echte locatiekaarten per speler.",
-    )
-    parser.add_argument(
-        "--suspect-cards",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Persoonskaarten en vragen over voorwerp, locatie en verdachte. "
-            "Gebruik --no-suspect-cards alleen voor de oude variant."
-        ),
-    )
-    parser.add_argument(
-        "--omroeper-onthoudt",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=(
-            "De omroeper herhaalt geen kaartje. Standaard automatisch: uit tot en "
-            f"met {CRIER_MEMORY_FROM - 1} spelers, aan vanaf {CRIER_MEMORY_FROM} spelers."
-        ),
-    )
+    parser.add_argument("--games", type=int, default=300)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument(
-        "--thief-aggression",
-        type=float,
-        default=0.55,
+        "--double-from",
+        type=int,
+        default=DOUBLE_ITEMS_FROM,
+        help="Vanaf dit aantal spelers staan de voorwerpen van elites op twee kaartjes.",
     )
-    parser.add_argument("--false-card-frequency", type=float, default=0.70)
     parser.add_argument(
-        "--communication-rate",
-        type=float,
-        default=0.0,
+        "--actions", type=int, choices=(1, 2), help="Kameracties per ronde (standaard 2 vanaf 8 spelers)."
+    )
+    parser.add_argument("--elite-gold", type=int, help="Startgoud voor elke elite.")
+    parser.add_argument("--thief-gold", type=int, help="Startgoud voor elke dief.")
+    parser.add_argument("--thieves", type=int, help="Aantal dieven.")
+    parser.add_argument(
+        "--steals",
+        type=int,
         help=(
-            "Optioneel botmodel voor eerlijk overleg buiten de kaartacties: de "
-            "kans per ronde dat een elite één zeker feit aan een andere speler "
-            "vertelt. Standaard 0: alleen informatie uit officiële acties."
+            "Hoe vaak een dief mag stelen. Standaard twee keer met twee dieven "
+            "en een keer met vier."
         ),
     )
-    parser.add_argument("--verbose", action="store_true")
     parser.add_argument(
-        "--progress",
+        "--steal-amount",
+        type=int,
+        help="Goud per diefstal. Standaard zoveel als er spelers zijn.",
+    )
+    parser.add_argument(
+        "--steal-when",
+        choices=("alarm", "always"),
+        default="always",
+        help="alarm: stelen mag pas na het alarm. always: vanaf de eerste ronde.",
+    )
+    parser.add_argument(
+        "--steal-plan",
+        choices=("asap", "need"),
+        help=(
+            "Meteen stelen, of pas als het goud nodig is. Standaard de beste "
+            "tactiek voor dit aantal spelers."
+        ),
+    )
+    parser.add_argument(
+        "--thief-real-pair",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="De dieven van een bende hebben hetzelfde echte voorwerp.",
+    )
+    parser.add_argument(
+        "--loot-kept",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Een dief houdt het goud dat hij steelt.",
+    )
+    parser.add_argument(
+        "--false-items",
+        choices=("own", "shared", "both"),
+        default="own",
+        help=(
+            "own: elke dief een eigen vals voorwerp. shared: een bende deelt er "
+            "een. both: elke dief heeft alle valse kaartjes van zijn bende."
+        ),
+    )
+    parser.add_argument(
+        "--thief-search-free",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Toon voortgang terwijl de spellen worden gesimuleerd.",
+        help="Fouilleren kost een dief niets.",
     )
-    parser.add_argument("--json", type=str, help="Schrijf de volledige samenvatting als JSON.")
+    parser.add_argument(
+        "--wrong-guess-public",
+        action="store_true",
+        help="Een fout doorgegeven vertrek wordt met de naam van de dief bekendgemaakt.",
+    )
+    parser.add_argument(
+        "--escape-round",
+        type=int,
+        help="De dieven kunnen niet ontsnappen voor het einde van deze ronde.",
+    )
+    parser.add_argument(
+        "--wrong-guess-wait",
+        type=int,
+        default=2,
+        help="Zoveel rondes mag een dief na een fout vertrek niets doorgeven.",
+    )
+    parser.add_argument(
+        "--wrong-guess-alarm",
+        type=int,
+        default=0,
+        help="Zoveel extra alarmrondes krijgen de elites per fout vertrek.",
+    )
+    parser.add_argument(
+        "--thief-guess",
+        type=int,
+        help=(
+            "Een dief gokt een vertrek zodra er hoogstens zoveel over zijn en hij "
+            "goud overhoudt voor het juiste. 0: hij gokt nooit. Standaard de "
+            "beste tactiek voor dit aantal spelers."
+        ),
+    )
+    parser.add_argument(
+        "--thief-free-sends",
+        type=int,
+        default=1,
+        help="Hoe vaak een dief gratis een vertrek mag doorgeven voordat hij betaalt.",
+    )
+    parser.add_argument(
+        "--thief-all-in",
+        type=int,
+        help="Een dief gokt ook met zijn laatste goud zodra er hoogstens zoveel over zijn.",
+    )
+    parser.add_argument(
+        "--thief-send-cost",
+        type=int,
+        help=(
+            "Wat een vertrek doorgeven een dief kost na zijn gratis poging. "
+            "Standaard niets."
+        ),
+    )
+    parser.add_argument(
+        "--gold-info",
+        choices=("open", "hidden", "report"),
+        default="hidden",
+        help=(
+            "open: iedereen ziet elkaars goud. hidden: niemand. report: geheim, "
+            "maar een dief koopt een overzicht voor zoveel goud als er spelers zijn."
+        ),
+    )
+    parser.add_argument(
+        "--theft-reserve",
+        type=int,
+        help="Goud dat een elite extra achterhoudt voor als hij bestolen wordt.",
+    )
+    parser.add_argument(
+        "--item-copies",
+        type=int,
+        default=2,
+        help="Op hoeveel kaartjes elk voorwerp van de elites staat.",
+    )
+    parser.add_argument(
+        "--search-shows-location",
+        action="store_true",
+        help="Fouilleren toont ook het locatiekaartje.",
+    )
+    parser.add_argument(
+        "--location-question",
+        choices=("line", "room"),
+        default="room",
+        help="line: noem een vleugel of verdieping. room: noem een kamer.",
+    )
+    parser.add_argument("--own-name", action="store_true", help="Je mag je eigen naam noemen.")
+    parser.add_argument("--crier", action="store_true", help="Speel met de omroeper.")
+    parser.add_argument(
+        "--thief-teams",
+        choices=("cards", "none", "pairs"),
+        default="pairs",
+        help=(
+            "pairs: vaste bendes die elkaar kennen (standaard). cards: via de "
+            "persoonskaartjes. none: dieven werken nooit samen."
+        ),
+    )
+    parser.add_argument(
+        "--thieves-same-line",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Alle dieven hebben hetzelfde locatiekaartje.",
+    )
+    parser.add_argument(
+        "--thieves-know",
+        action="store_true",
+        help="De dieven weten vanaf de start wie de andere dieven zijn.",
+    )
+    parser.add_argument(
+        "--alarm",
+        type=int,
+        help=(
+            "Rondes die de elites nog krijgen nadat de dieven de kamer doorgaven "
+            "(standaard: de afgestelde waarde per spelersaantal)."
+        ),
+    )
+    parser.add_argument(
+        "--race",
+        choices=("gang", "all", "any", "off"),
+        default="gang",
+        help=(
+            "De dieven zoeken de kamer ook. gang: beide dieven van een bende "
+            "moeten hem doorgeven (standaard). all: alle dieven. any: een dief "
+            "is genoeg. off: geen race."
+        ),
+    )
+    parser.add_argument(
+        "--limit", type=int, default=6, help="De ronde waarin de dieven stelen."
+    )
+    parser.add_argument("--horizon", type=int, default=16)
+    parser.add_argument("--json", type=str)
     parser.add_argument("--self-test", action="store_true")
     return parser.parse_args()
 
@@ -2048,74 +2371,55 @@ def main() -> None:
         _self_test()
         print("self-test: ok")
         return
-
     report: dict[str, Any] = {}
-    sharing_profile = {
-        0.0: "geen extra overleg, alleen de kaartacties en het eigen schema",
-        1.0: "iedere elite deelt elke ronde één zeker feit",
-    }.get(
-        args.communication_rate,
-        f"iedere elite deelt met kans {args.communication_rate:.0%} één zeker feit",
-    )
-    crier_profile = {
-        None: f"automatisch (vanaf {CRIER_MEMORY_FROM} spelers)",
-        True: "altijd",
-        False: "nooit",
-    }[args.omroeper_onthoudt]
-    print(
-        f"Simulatieprofiel: exacte oplossingen, persoonskaarten="
-        f"{'aan' if args.suspect_cards else 'uit'}, omroeper onthoudt: "
-        f"{crier_profile}, {sharing_profile}.",
-        file=sys.stderr,
-        flush=True,
-    )
-    for player_count in args.players:
+    for players in args.players:
         config = GameConfig(
-            player_count,
-            max_rounds=None if args.rounds == 0 else args.rounds,
-            real_item_cards_per_player=args.item_cards,
-            real_location_cards_per_player=args.location_cards,
-            suspect_cards=args.suspect_cards,
-            thief_aggression=args.thief_aggression,
-            false_card_frequency=args.false_card_frequency,
-            communication_rate=args.communication_rate,
-            crier_remembers=args.omroeper_onthoudt,
-            verbose=args.verbose,
+            players,
+            round_limit=args.limit,
+            horizon=args.horizon,
+            double_from=args.double_from,
+            room_actions=args.actions,
+            elite_gold=args.elite_gold,
+            thief_gold=args.thief_gold,
+            thief_count=args.thieves,
+            steals=args.steals,
+            steal_amount=args.steal_amount,
+            gold_info=args.gold_info,
+            steal_when=args.steal_when,
+            steal_plan=args.steal_plan,
+            wrong_guess_public=args.wrong_guess_public,
+            thief_search_free=args.thief_search_free,
+            false_items=args.false_items,
+            thief_real_pair=args.thief_real_pair,
+            loot_kept=args.loot_kept,
+            wrong_guess_wait=args.wrong_guess_wait,
+            escape_round=args.escape_round,
+            wrong_guess_alarm=args.wrong_guess_alarm,
+            thief_guess=args.thief_guess,
+            thief_all_in=args.thief_all_in,
+            thief_free_sends=args.thief_free_sends,
+            thief_send_cost=args.thief_send_cost,
+            theft_reserve=args.theft_reserve,
+            item_copies=args.item_copies,
+            search_shows_location=args.search_shows_location,
+            location_question=args.location_question,
+            own_name=args.own_name,
+            crier=args.crier,
+            race="" if args.race == "off" else args.race,
+            alarm_rounds=args.alarm,
+            thieves_know=args.thieves_know,
+            thieves_same_line=args.thieves_same_line,
+            thief_teams="" if args.thief_teams == "cards" else args.thief_teams,
         )
-        if args.progress:
-            print(
-                f"Simuleer {args.games} spellen met {player_count} spelers...",
-                file=sys.stderr,
-                flush=True,
-            )
-        results = []
-        progress_interval = max(1, args.games // 10)
-        for trial in range(args.games):
-            results.append(
-                run_game(
-                    config,
-                    args.seed + player_count * 100_000 + trial,
-                )
-            )
-            completed = trial + 1
-            if (
-                args.progress
-                and (completed % progress_interval == 0 or completed == args.games)
-            ):
-                print(
-                    f"  {player_count} spelers: {completed}/{args.games} spellen",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        report[str(player_count)] = summarize(results)
-        if args.verbose and results:
-            print(json.dumps(results[0].summary_dict(), indent=2, ensure_ascii=False))
-
-    _print_report(report)
+        results = [
+            run_game(config, args.seed + players * 100_000 + trial)
+            for trial in range(args.games)
+        ]
+        report[str(players)] = summarize(results, config)
+    print_report(report, range(2, min(args.horizon, 12) + 1))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as output:
             json.dump(report, output, indent=2, ensure_ascii=False)
-        print(f"\nJSON geschreven naar {args.json}")
 
 
 if __name__ == "__main__":
