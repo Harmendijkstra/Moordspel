@@ -11,7 +11,7 @@ The rules it plays by default:
   thief's real item is on one card, and so is his false (stolen) item.
 * The race. There are two thieves, or four from ten players. They work in
   gangs of two that know each other from the start and look for the room as
-  well. From six players all thieves hold the same location card. When both
+  well. From seven players all thieves hold the same location card. When both
   thieves of a gang have sent the
   room, the alarm sounds: the elites then have one more round to send the full
   solution, and at least until the end of the escape round of the table. If
@@ -57,9 +57,9 @@ ALARM_ROUNDS = {4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1, 11: 1, 12: 1}
 SEARCH_COST = 2
 SEND_COST = 2
 # All thieves hold the same location card when there are this many elites.
-SAME_LINE_ELITES = 4
+SAME_LINE_ELITES = 5
 # The thieves cannot escape before the end of this round.
-ESCAPE_ROUND = {4: 3, 5: 4, 6: 3, 7: 4, 8: 4, 9: 4, 10: 5, 11: 5, 12: 6}
+ESCAPE_ROUND = {4: 3, 5: 4, 6: 4, 7: 4, 8: 4, 9: 4, 10: 5, 11: 5, 12: 6}
 # How the thief bots play: when they steal ("asap" or "need"), with how many
 # rooms left they try one, and with how many they stake their last chance.
 # This is the tactic that won most often for each number of players.
@@ -930,6 +930,13 @@ class GameResult:
     actions: Counter[str]
     elite_gold: list[int]
     events: list[dict[str, Any]]
+    # "gepakt": an elite solved it before the alarm. "voorkomen": after the
+    # alarm, so the gang got away without the loot. "buit": nobody did in time.
+    ending: str | None = None
+    alarm_round: int | None = None
+    # How many gangs there are, and how many sent the room before the end.
+    gangs: int = 1
+    gangs_inside: int = 0
 
 
 class Game:
@@ -1157,6 +1164,18 @@ class Game:
             actions=self.actions + Counter(geblokkeerd=len(self.blocked)),
             elite_gold=[player.gold for player in self.players if not player.is_thief],
             events=self.events,
+            ending=(
+                None
+                if not self.over
+                else "buit"
+                if self.winner is None
+                else "gepakt"
+                if self.alarm_round is None
+                else "voorkomen"
+            ),
+            alarm_round=self.alarm_round,
+            gangs=len(self.thief_groups),
+            gangs_inside=sum(group <= self.thief_sent for group in self.thief_groups),
         )
 
     def _elect_sheriff(self) -> None:
@@ -1329,7 +1348,8 @@ class Game:
             card = int(pid not in actor.book.kind and actor.book.room() is None)
             if self._wants_loot(actor):
                 return self._loot_value(actor, pid) + card
-            return 0 if self.alarm_round is not None else card
+            # After the alarm a gang that is not in yet still looks for the room.
+            return card
         return actor.book.interest(pid)
 
     def _room_score(self, chooser: Player, pid: int) -> float:
@@ -1944,6 +1964,12 @@ def summarize(results: list[GameResult], config: GameConfig) -> dict[str, Any]:
         "alarm_rounds": config.alarm,
         "elite_win_rate": sum(result.outcome == "elite" for result in results) / games,
         "thief_escape_rate": sum(result.outcome == "dieven" for result in results) / games,
+        "caught_rate": sum(result.ending == "gepakt" for result in results) / games,
+        "prevented_rate": sum(result.ending == "voorkomen" for result in results) / games,
+        "second_gang_rate": (
+            sum(result.gangs_inside > 1 for result in results if result.ending == "buit")
+            / max(1, sum(result.ending == "buit" for result in results))
+        ),
         "median_decided_round": (
             statistics.median(
                 result.decided_round for result in results if result.decided_round
@@ -2034,6 +2060,17 @@ def print_report(report: dict[str, dict[str, Any]], limits: range) -> None:
                 f"{row['elite_gold']:>9} | {row['items']:>10} | {row['elite_win_rate']:>10.0%} | "
                 f"{row['thief_escape_rate']:>13.0%} | {open_rate:>14.0%} | "
                 f"{'-' if decided is None else f'{decided:.0f}'}"
+            )
+    if any(row["race"] for row in report.values()):
+        print("\nAFLOOP")
+        print(
+            "spelers | dieven gepakt | roof voorkomen (bende ontsnapt zonder buit) | "
+            "roof gelukt | waarvan tweede bende ook weg"
+        )
+        for players, row in report.items():
+            print(
+                f"{players:>7} | {row['caught_rate']:>13.0%} | {row['prevented_rate']:>43.0%} | "
+                f"{row['thief_escape_rate']:>11.0%} | {row['second_gang_rate']:>4.0%}"
             )
     print("\nTEMPO - gemiddelde ronde waarin de eerste elite dit weet")
     print("spelers | kamer | dieven | voorwerpen | eerste bondgenootschap | elites met bondgenoot")
